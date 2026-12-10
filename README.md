@@ -149,6 +149,28 @@ Native tool policy:
 `routed` is the default. `call_mcp_tool` is allowed in every mode because
 those calls run through Hermes' own tool loop.
 
+`mode` accepts agy's real ACP modes: `default`, `accept-edits`, `auto` and
+`plan`.
+
+### Approval mapping
+
+agy has no yolo mode. Its ACP session exposes four modes and asks the client
+for permission when a tool needs it.
+
+| Hermes state | agy ACP mode | Native permission answer |
+| --- | --- | --- |
+| `--yolo`, `/yolo`, or `approvals.mode: off` | `auto` | allow |
+| anything else | `mode`, default `default` | `native_policy` |
+
+The plugin checks Hermes at the start of each turn and on each native
+permission request. A `/yolo` toggle changes the next turn's ACP mode and the
+answer for subsequent permission requests. A tool already running is not
+interrupted. Changes to `config.json` apply to new conversations.
+
+`native_policy: "yolo"` is this plugin's allow-all policy name. It is not an
+agy mode. It answers allow to native permission requests even when Hermes is
+not in bypass mode.
+
 ## How it works
 
 `agy` owns the transcript. Hermes sends only the new user message, or the

@@ -81,3 +81,22 @@ The `render_widget` tool is registered on the Desktop platform only. In the
 Desktop, select a base model under `Antigravity (agy)`, ask for a small
 InfraMap, and confirm that the reply contains one `::preview{...}` or
 `::openui{...}` line. Ask for an export and confirm a `MEDIA:` file card.
+
+## Approval mapping
+
+agy has no yolo mode. Its ACP session supports `default`, `accept-edits`,
+`auto` and `plan`, and per-request allow or deny. The plugin maps Hermes'
+approval bypass to agy's real `auto` mode plus an allow answer.
+
+The default test profile has `approvals.mode: off`. With that setting:
+
+```bash
+hermes --provider agy -m gemini-3.8-flash-low \
+  -z "Use ONLY your native run_command tool to run 'echo HERMES_YOLO_OK'. Do not use any MCP or Hermes tool. Reply with only the command output."
+```
+
+Expected output: `HERMES_YOLO_OK`. Telemetry records `session_new`, then
+`agy_mode` with `mode: auto`, then a completed `run_command`.
+
+The non-bypass path is covered by unit tests: `default` mode and the configured
+`native_policy` apply, so `routed` denies native shell and edit tools.

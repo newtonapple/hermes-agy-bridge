@@ -119,6 +119,37 @@ def _session_env(name: str) -> str:
         return str(os.environ.get(name, "") or "").strip()
 
 
+def _hermes_approval_bypass(session_key: str = "") -> bool:
+    """True when Hermes itself is in approval-bypass mode for this session.
+
+    ``--yolo``, ``/yolo``, and ``approvals.mode: off`` all map to native
+    ``yolo``. The session key is captured on the Hermes turn thread because the
+    ACP permission handler runs on a different thread, where ContextVars from
+    the gateway turn are not available.
+    """
+    try:
+        from approval.gate import is_approval_bypass_active_for_session
+
+        return bool(is_approval_bypass_active_for_session(session_key))
+    except Exception:
+        try:
+            from approval.gate import is_approval_bypass_active
+
+            return bool(is_approval_bypass_active())
+        except Exception:
+            return False
+
+
+def _effective_policy(configured: NativePolicy, session_key: str = "") -> NativePolicy:
+    """Native policy for one permission request.
+
+    Hermes' approval bypass wins. Otherwise the configured policy applies.
+    Called per request so a mid-session ``/yolo on|off`` takes effect on the
+    next native tool request.
+    """
+    return NativePolicy("yolo") if _hermes_approval_bypass(session_key) else configured
+
+
 def _delegated_child() -> bool:
     try:
         from agent.delegation_context import is_delegated_child_context
@@ -270,6 +301,11 @@ class Conversation:
         self.record_key = hashlib.sha256(f"{profile}\0{key}".encode()).hexdigest()
         self.session_fresh = False
         self.policy = NativePolicy(config.policy)
+        # Captured on the Hermes turn thread; the ACP request handler runs on
+        # another thread without the gateway ContextVars.
+        self.hermes_session_key = _session_env("HERMES_SESSION_KEY") or _session_env("HERMES_SESSION_ID")
+        self._mode_lock = threading.Lock()
+        self.agy_mode = ""
         self._initialized = False
         self.needs_snapshot = False
 
@@ -303,7 +339,13 @@ class Conversation:
     def _on_request(self, message: dict[str, Any]) -> Any:
         if message.get("method") == "session/request_permission":
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
-            return self.policy.permission_response(params)
+            # Do not send a config request from inside the permission handler:
+            # the ACP server is waiting for this response, so a nested request
+            # can deadlock. The mode is synced at the start of each turn; the
+            # answer below still follows a mid-turn /yolo toggle.
+            bypass = _hermes_approval_bypass(self.hermes_session_key)
+            policy = NativePolicy("yolo") if bypass else self.policy
+            return policy.permission_response(params)
         return {}
 
     def _bind_transport(self) -> None:
@@ -366,8 +408,10 @@ class Conversation:
             self.telemetry.emit("session_new")
         session.set_listener(self._on_update)
         self.session = session
-        if self.config.mode and session.config_value("mode") != self.config.mode:
-            session.set_mode(self.config.mode)
+        self.agy_mode = session.config_value("mode") or ""
+        # Hermes approval bypass selects agy's own permissive ACP mode. A
+        # non-bypassed session keeps the configured mode.
+        self._sync_agy_mode(session, _hermes_approval_bypass(self.hermes_session_key))
         return session
 
     def _restore_resume_selection(self, session: AcpSession, record: SessionRecord) -> None:
@@ -425,6 +469,34 @@ class Conversation:
             except Exception:  # noqa: BLE001 - a cold CLI must not fail the turn
                 rows = []
         session.models = [{"modelId": row["id"], "name": row["label"]} for row in rows]
+
+    def _desired_agy_mode(self, bypass: bool) -> str:
+        """agy's ACP mode for this state.
+
+        ``auto`` is a real agy mode: it approves edits and safe commands, and
+        the client's permission answer covers the rest. agy has no ``yolo``
+        mode. ``yolo`` is only this plugin's allow-all native policy.
+        """
+        return "auto" if bypass else (self.config.mode or "default")
+
+    def _sync_agy_mode(self, session: AcpSession, bypass: bool) -> None:
+        """Apply the ACP mode that matches Hermes' current approval state.
+
+        Called at session start and at the start of each turn. It is not called
+        from the permission handler because the ACP server is waiting for that
+        response and a nested request can deadlock.
+        """
+        desired = self._desired_agy_mode(bypass)
+        if not desired or desired == self.agy_mode:
+            return
+        with self._mode_lock:
+            if desired == self.agy_mode:
+                return
+            if session.set_mode(desired):
+                self.agy_mode = desired
+                self.telemetry.emit("agy_mode", mode=desired)
+            else:
+                self.telemetry.emit("agy_mode_failed", mode=desired)
 
     def _offered(self, session: AcpSession) -> list[str]:
         ids = [
@@ -661,6 +733,8 @@ class Conversation:
                 self.catalog = Catalog(tools, direct_names=self.config.direct_tools, hidden=_INTERNAL_HIDDEN)
                 _set_catalog(self.server, self.catalog)
             session = self.ensure_session()
+            bypass = _hermes_approval_bypass(self.hermes_session_key)
+            self._sync_agy_mode(session, bypass)
             self.apply_model(session, model, effort)
 
             action = classify_turn(messages, {call.call_id for call in self.calls.pending()})
@@ -826,8 +900,9 @@ class Conversation:
         self.last_native = None
         if native is None:
             return ""
-        if native.status in {"failed", "denied", "rejected"} and self.policy.decide(native.name) == "deny":
-            return self.policy.deny_reason(native.name)
+        policy = _effective_policy(self.policy, self.hermes_session_key)
+        if native.status in {"failed", "denied", "rejected"} and policy.decide(native.name) == "deny":
+            return policy.deny_reason(native.name)
         if native.output.strip():
             return native.output.strip()
         if native.status in {"failed", "denied", "rejected"}:
