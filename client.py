@@ -26,7 +26,7 @@ from .bridge.server import BridgeServer
 from .bridge.calls import BridgeCallStore
 from .bridge.catalog import Catalog
 from .config import AgyConfig, cache_dir, load_config
-from .history.projection import classify_turn, latest_user_text
+from .history.projection import classify_turn, image_fingerprint, latest_user_text, latest_user_turn
 from .history.snapshots import render_snapshot
 from .models import (
     DEFAULT_THOUGHT_LEVEL,
@@ -85,6 +85,15 @@ System instructions from the host application (follow them):
 
 Tool bridge:
 {bridge}"""
+
+#: Reply for a turn whose only content was an image the bridge cannot send.
+UNUSABLE_IMAGE_REPLY = (
+    "Your message contained an image, but none of it could be sent to agy: remote "
+    "http(s) image URLs are never fetched, and broken, empty, non-image, malformed "
+    "or oversized (over 20 MiB decoded) attachments are skipped. Nothing was sent "
+    "and the conversation is unchanged. Re-attach the picture as a local file path "
+    "or an inline data URL, or send a text request."
+)
 
 
 def _effective_timeout(value: Any, default: float) -> float:
@@ -177,20 +186,32 @@ def _render_text(content: Any) -> str:
     return str(content)
 
 
-def conversation_key(messages: list[dict], cwd: str) -> str:
-    """Stable identity for one Hermes conversation; "" means stateless."""
-    if _delegated_child():
-        child_id = _session_env("HERMES_SESSION_ID")
-        if child_id:
-            return "delegated:" + child_id
-        # No own id: any key could be shared with the parent or a sibling.
-        material = f"{cwd}\0{_render_text((messages[0] or {}).get('content')) if messages else ''}"
-        return "" if not material else "anon:" + hashlib.sha256(material.encode()).hexdigest()[:32]
-    identity = _session_env("HERMES_SESSION_KEY") or _session_env("HERMES_SESSION_ID")
-    if identity:
-        profile = os.environ.get("HERMES_PROFILE", "").strip() or os.environ.get("HERMES_HOME", "").strip()
-        return f"hermes:{profile}:{identity}" if profile else "hermes:" + identity
-    opening: list[str] = []
+def _key_material(message: Any) -> str:
+    """One message's contribution to a conversation key: its text, then its images.
+
+    The fingerprint of the declared image parts rides along, so a conversation
+    that opens with a picture is not the same conversation as an identical empty
+    one. Files are named, never opened, and an inline payload is hashed, so no
+    picture byte ends up in the key. Text-only messages contribute exactly what
+    they contributed before images existed.
+    """
+    content = (message or {}).get("content") if isinstance(message, dict) else None
+    text = _render_text(content)
+    fingerprint = image_fingerprint(content)
+    return f"{text}\0img:{fingerprint}" if fingerprint else text
+
+
+def _opening_material(messages: list[dict]) -> str:
+    """Key material of a request's opening: the leading system/context run, through the first user message.
+
+    Hermes resends the whole transcript every turn, so a conversation is named by
+    how it opens. The scan stops at the first user message, and at an assistant or
+    tool message, where a new conversation begins. Each part carries that
+    message's text and its image fingerprint: a delegated child with no id of its
+    own shares a system prompt with its siblings, so the picture on its first user
+    message is what keeps two children out of one native session.
+    """
+    parts: list[str] = []
     for message in messages:
         if not isinstance(message, dict):
             continue
@@ -199,12 +220,30 @@ def conversation_key(messages: list[dict], cwd: str) -> str:
             break
         if role not in {"system", "context", "user"}:
             continue
-        opening.append(f"{role}\0{_render_text(message.get('content'))}")
+        parts.append(f"{role}\0{_key_material(message)}")
         if role == "user":
             break
+    return "\0".join(parts)
+
+
+def conversation_key(messages: list[dict], cwd: str) -> str:
+    """Stable identity for one Hermes conversation; "" means stateless."""
+    if _delegated_child():
+        child_id = _session_env("HERMES_SESSION_ID")
+        if child_id:
+            return "delegated:" + child_id
+        # No own id: any key could be shared with the parent or a sibling, so the
+        # whole opening is the material, first user image included.
+        material = f"{cwd}\0{_opening_material(messages)}"
+        return "" if not material else "anon:" + hashlib.sha256(material.encode()).hexdigest()[:32]
+    identity = _session_env("HERMES_SESSION_KEY") or _session_env("HERMES_SESSION_ID")
+    if identity:
+        profile = os.environ.get("HERMES_PROFILE", "").strip() or os.environ.get("HERMES_HOME", "").strip()
+        return f"hermes:{profile}:{identity}" if profile else "hermes:" + identity
+    opening = _opening_material(messages)
     if not opening:
         return ""
-    return "sha256:" + hashlib.sha256((f"{cwd}\0" + "\0".join(opening)).encode()).hexdigest()
+    return "sha256:" + hashlib.sha256(f"{cwd}\0{opening}".encode()).hexdigest()
 
 
 def _system_text(messages: list[dict], limit: int = 12000) -> str:
@@ -679,13 +718,15 @@ class Conversation:
         direct = "; ".join(rows) or "none"
         return _BRIDGE_INSTRUCTIONS.format(direct=direct)
 
-    def _seed_blocks(self, messages: list[dict], text: str) -> list[dict[str, Any]]:
+    def _seed_blocks(
+        self, messages: list[dict], text: str, images: list[dict[str, Any]] | tuple[dict[str, Any], ...] = ()
+    ) -> list[dict[str, Any]]:
         system = _system_text(messages)
         preamble = _PREAMBLE.format(system=system or "(none)", bridge=self._bridge_block())
-        return [
-            {"type": "text", "text": preamble},
-            {"type": "text", "text": text},
-        ]
+        blocks = [{"type": "text", "text": preamble}, *images]
+        if text:
+            blocks.append({"type": "text", "text": text})
+        return blocks
 
     def _new_session(self) -> AcpSession:
         if self.session is not None:
@@ -704,11 +745,17 @@ class Conversation:
         return self.ensure_session()
 
     def _recover(self, messages: list[dict], text: str) -> Turn:
+        """Rebuild the native session and seed it with a bounded snapshot.
+
+        No image rides a recovery: a snapshot is text-only history, and an image
+        from an earlier turn is a picture agy already answered.
+        """
         snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
         session = self._new_session()
         self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
         blocks = self._seed_blocks(messages, text)
-        blocks.append({"type": "text", "text": snapshot})
+        if snapshot:
+            blocks.append({"type": "text", "text": snapshot})
         self.prompt = session.prompt(blocks)
         self.prompt_started_at = time.monotonic()
         return self.prompt
@@ -764,6 +811,23 @@ class Conversation:
             elif action.kind == "recover":
                 turn = self._recover(messages, self._spill_text(action.text))
             else:
+                # The newest user message is the only image source: a transcript
+                # replay would make agy re-read a picture it already answered.
+                latest = latest_user_turn(messages)
+                images = list(latest.images) if latest is not None else []
+                prompt_text = self._spill_text(action.text)
+                if not prompt_text and not images:
+                    # The turn declared an image and extraction skipped it (a
+                    # remote URL, a broken file). Answer plainly instead of
+                    # raising, and leave the pending prompt, the fresh-session
+                    # flag and the snapshot request untouched: nothing was sent,
+                    # so the session state must not move.
+                    return {
+                        "text": UNUSABLE_IMAGE_REPLY,
+                        "tool_calls": [],
+                        "finish_reason": "stop",
+                        "usage": _usage_payload({}, self.context_used),
+                    }
                 if self.prompt is not None and not self.prompt.done:
                     self._abandon_calls("superseded by a new user turn")
                     session.cancel()
@@ -774,19 +838,20 @@ class Conversation:
                     self.prompt = None
                 fresh = self.session_fresh
                 self.session_fresh = False
-                prompt_text = self._spill_text(action.text)
-                blocks = self._seed_blocks(messages, prompt_text) if fresh else [
-                    {"type": "text", "text": prompt_text}
-                ]
+                text_block = [{"type": "text", "text": prompt_text}] if prompt_text else []
+                blocks = (
+                    self._seed_blocks(messages, prompt_text, images)
+                    if fresh
+                    else [*images, *text_block]
+                )
                 if self.needs_snapshot:
                     # The native session was unrecoverable: seed this fresh
                     # session with a bounded snapshot, never the full transcript.
                     snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
-                    blocks.append({"type": "text", "text": snapshot})
                     self.needs_snapshot = False
                     self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
-                if not action.text:
-                    raise AcpError("agy bridge: no user message to send")
+                    if snapshot:
+                        blocks.append({"type": "text", "text": snapshot})
                 self.prompt = session.prompt(blocks)
                 self.prompt_started_at = time.monotonic()
                 self.turn_count += 1
@@ -795,6 +860,7 @@ class Conversation:
                     "turn_start",
                     prompt_bytes=sum(len(str(block.get("text") or "")) for block in blocks),
                     fresh=fresh,
+                    images=len(images),
                 )
 
             return self._await_turn(turn, timeout)
@@ -1131,7 +1197,7 @@ class AgyClient:
         key = conversation_key(messages, self.cwd)
         if not key:
             key = "anon:" + hashlib.sha256(
-                (self.cwd + "\0" + _render_text((messages[-1] or {}).get("content"))).encode()
+                (self.cwd + "\0" + _key_material(messages[-1] if messages else {})).encode()
             ).hexdigest()[:32]
         self._keys.add(key)
         return _REGISTRY.get(

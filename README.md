@@ -193,7 +193,17 @@ pass through unchanged.
 
 - There is no poll handoff for tool calls. A tool that runs longer than
   `bridge_park_timeout`, 150 seconds by default, returns an error.
-- Images are not forwarded. The provider does not declare vision support.
+- Images attached to the newest user message are forwarded to `agy` as native
+  ACP image blocks (data URLs, local paths and `file://` URLs, Anthropic and ACP
+  block shapes). The format of a local file comes from its bytes, never its
+  suffix, and the bytes have to add up: a file that is only a signature, one that
+  declares its canvas and carries no pixel data, one that stops part-way through
+  the picture, and anything that is not a regular file are skipped. Remote
+  `http(s)` image URLs are skipped, never fetched, and a single image is capped at
+  20 MiB decoded. A data URL is decoded verbatim, comma to the end, so a payload
+  that needs trimming is skipped like any other malformed one. A turn whose only
+  image is skipped answers with a note that nothing was sent, instead of an error.
+  Tool-result images are not forwarded.
 - A full 1M context has to be built over several turns or read from files.
   `agy` rejects a single prompt larger than its cap.
 

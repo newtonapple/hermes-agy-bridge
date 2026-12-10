@@ -209,7 +209,26 @@ class Server:
             )
             result(request_id, {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 4}})
             return
-        if os.environ.get("FAKE_AGY_ECHO_PROMPT") == "1":
+        image_count = sum(
+            1 for block in (params.get("prompt") or [])
+            if isinstance(block, dict) and block.get("type") == "image"
+        )
+        if os.environ.get("FAKE_AGY_ECHO_IMAGES") == "1":
+            text = f"images:{image_count}"
+        elif os.environ.get("FAKE_AGY_ECHO_JSON") == "1":
+            # The blocks themselves, so a test can pin the exact ACP image fields
+            # and the text that rides beside them.
+            text = json.dumps(params.get("prompt") or [])
+        elif os.environ.get("FAKE_AGY_ECHO_BLOCKS") == "1":
+            # The block sequence the engine received, in order, so a test can pin
+            # image-before-text and the absence of an empty text block.
+            types = [
+                str(block.get("type") or "?")
+                for block in (params.get("prompt") or [])
+                if isinstance(block, dict)
+            ]
+            text = "blocks:" + ",".join(types)
+        elif os.environ.get("FAKE_AGY_ECHO_PROMPT") == "1":
             blocks = params.get("prompt") or []
             text = "\n".join(
                 str(block.get("text") or "") for block in blocks if isinstance(block, dict)

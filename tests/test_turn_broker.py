@@ -202,7 +202,10 @@ class CanonicalizeTest(unittest.TestCase):
             {"role": "user", "content": [{"type": "text", "text": "ask"}]},
             {"role": "user", "content": [{"type": "input_image", "content": "data:image/png;base64,QUJD"}]},
         ]
-        self.assertEqual(classify_turn(messages, []).kind, "recover")
+        # A declared image part is a turn of its own: it prompts with empty text
+        # and never falls back to the older "ask" prompt.
+        self.assertEqual(classify_turn(messages, []), TurnAction(kind="prompt_user", text=""))
+        self.assertEqual(latest_user_text(messages), "")
         snapshot = render_snapshot(messages, max_bytes=2048)
         self.assertNotIn("base64", snapshot)
         self.assertIn("ask", snapshot)
@@ -335,7 +338,8 @@ class ClassifyTurnTest(unittest.TestCase):
             {"role": "user", "content": [{"type": "image_url", "image_url": {"url": IMAGE_URL}}]},
         ]
         action = classify_turn(messages, [])
-        self.assertEqual(action, TurnAction(kind="recover"))
+        self.assertEqual(action, TurnAction(kind="prompt_user", text=""))
+        self.assertNotIn("old prompt", action.text)
         self.assertEqual(latest_user_text(messages), "")
 
         # The same shape with text is a normal prompt_user turn.

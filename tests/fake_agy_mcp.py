@@ -68,6 +68,10 @@ class McpServer(Server):
             )
             return
         if method == "session/load":
+            if os.environ.get("FAKE_AGY_NO_SESSION") == "1":
+                # Same missing-session answer as the plain fake (see fake_agy).
+                super().handle(message)
+                return
             self._remember_servers(params)
             result(
                 message.get("id"),

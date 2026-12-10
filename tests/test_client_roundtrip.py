@@ -37,6 +37,28 @@ def _tool(name: str) -> dict:
     }
 
 
+#: A 1x1 PNG, the smallest payload the fake accepts as an image block.
+TINY_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ"
+    "/pLvAAAAAElFTkSuQmCC"
+)
+DATA_URL = f"data:image/png;base64,{TINY_PNG}"
+
+#: A second inline image, so a test can tell this turn's picture from an older one.
+OTHER_DATA_URL = "data:image/png;base64,QUJD"
+
+#: The ACP block the fake receives for ``DATA_URL``.
+TINY_BLOCK = {"type": "image", "data": TINY_PNG, "mimeType": "image/png"}
+
+
+def _image_message(text: str = "what colour", url: str = DATA_URL) -> dict:
+    content: list[dict] = []
+    if text:
+        content.append({"type": "text", "text": text})
+    content.append({"type": "image_url", "image_url": {"url": url}})
+    return {"role": "user", "content": content}
+
+
 @unittest.skipUnless(_lane_modules_present(), "lane modules not merged yet")
 class ClientRoundTripTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -62,6 +84,16 @@ class ClientRoundTripTest(unittest.TestCase):
         from agy_bridge_plugin.client import AgyClient
 
         return AgyClient(command=sys.executable, args=[FAKE], acp_cwd=str(ROOT))
+
+    def _drop_the_warm_session(self) -> None:
+        """Close every live child and conversation; the durable record survives.
+
+        The next request therefore resumes a native session the fake has
+        forgotten (``FAKE_AGY_NO_SESSION``), which is the failed-load path.
+        """
+        from agy_bridge_plugin.client import _REGISTRY
+
+        _REGISTRY.close()
 
     def test_tool_roundtrip_and_directive(self) -> None:
         client = self._client()
@@ -165,6 +197,246 @@ class ClientRoundTripTest(unittest.TestCase):
             self.assertEqual(list(inbound.glob("*.txt")), [])
         finally:
             os.environ.pop("FAKE_AGY_ECHO_PROMPT", None)
+
+    def test_user_image_reaches_the_acp_prompt(self) -> None:
+        os.environ["FAKE_AGY_ECHO_IMAGES"] = "1"
+        try:
+            client = self._client()
+            response = client.chat.completions.create(
+                model="gemini-3.8-flash-low",
+                messages=[_image_message()],
+                stream=False,
+            )
+            self.assertEqual(response.choices[0].message.content, "images:1")
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_IMAGES", None)
+
+    def test_images_ride_as_blocks_before_the_request_text(self) -> None:
+        """A fresh session seeds the preamble, then the image, then the question."""
+        os.environ["FAKE_AGY_ECHO_BLOCKS"] = "1"
+        try:
+            client = self._client()
+            response = client.chat.completions.create(
+                model="gemini-3.8-flash-low",
+                messages=[_image_message()],
+                stream=False,
+            )
+            self.assertEqual(response.choices[0].message.content, "blocks:text,image,text")
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_BLOCKS", None)
+
+    def test_image_only_turn_sends_no_empty_text_block(self) -> None:
+        os.environ["FAKE_AGY_ECHO_BLOCKS"] = "1"
+        try:
+            client = self._client()
+            response = client.chat.completions.create(
+                model="gemini-3.8-flash-low",
+                messages=[_image_message(text="")],
+                stream=False,
+            )
+            self.assertEqual(response.choices[0].message.content, "blocks:text,image")
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_BLOCKS", None)
+
+    def test_later_turns_never_replay_an_earlier_image(self) -> None:
+        os.environ["FAKE_AGY_ECHO_IMAGES"] = "1"
+        try:
+            client = self._client()
+            messages = [_image_message()]
+            first = client.chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, stream=False
+            )
+            self.assertEqual(first.choices[0].message.content, "images:1")
+            messages.append({"role": "assistant", "content": "a red pixel"})
+            messages.append({"role": "user", "content": "and now?"})
+            second = client.chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, stream=False
+            )
+            self.assertEqual(second.choices[0].message.content, "images:0")
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_IMAGES", None)
+
+    def test_warm_session_keeps_images_before_the_text(self) -> None:
+        """Every turn sends its own newest image, first, with no empty text block."""
+        os.environ["FAKE_AGY_ECHO_BLOCKS"] = "1"
+        try:
+            client = self._client()
+            messages = [_image_message()]
+            first = client.chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, stream=False
+            )
+            self.assertEqual(first.choices[0].message.content, "blocks:text,image,text")
+            messages.append({"role": "assistant", "content": "a red pixel"})
+            messages.append({"role": "user", "content": [{"type": "image_url", "image_url": {"url": DATA_URL}}]})
+            second = client.chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, stream=False
+            )
+            self.assertEqual(second.choices[0].message.content, "blocks:image")
+            messages.append({"role": "assistant", "content": "a blue pixel"})
+            messages.append(_image_message(text="and this one?"))
+            third = client.chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, stream=False
+            )
+            self.assertEqual(third.choices[0].message.content, "blocks:image,text")
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_BLOCKS", None)
+
+    def test_a_recovery_never_replays_an_answered_image(self) -> None:
+        """An assistant tail is recovery: a snapshot is text, and no image rides it."""
+        os.environ["FAKE_AGY_ECHO_IMAGES"] = "1"
+        try:
+            client = self._client()
+            response = client.chat.completions.create(
+                model="gemini-3.8-flash-low",
+                messages=[
+                    _image_message(),
+                    {"role": "assistant", "content": "an answer Hermes did not keep"},
+                ],
+                stream=False,
+            )
+            self.assertEqual(response.choices[0].message.content, "images:0")
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_IMAGES", None)
+
+    def test_a_failed_load_sends_only_the_new_turn_image(self) -> None:
+        """On the snapshot path the new picture rides exactly once; the old is history."""
+        os.environ["FAKE_AGY_ECHO_JSON"] = "1"
+        try:
+            client = self._client()
+            messages = [_image_message()]
+            first = client.chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, stream=False
+            )
+            first_blocks = json.loads(first.choices[0].message.content)
+            self.assertEqual(
+                [block["type"] for block in first_blocks], ["text", "image", "text"]
+            )
+            messages.append({"role": "assistant", "content": "a red pixel"})
+            self._drop_the_warm_session()
+            os.environ["FAKE_AGY_NO_SESSION"] = "1"
+            messages.append(_image_message(text="and this one?", url=OTHER_DATA_URL))
+            second = self._client().chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, stream=False
+            )
+            blocks = json.loads(second.choices[0].message.content)
+            # Preamble, this turn's image, this turn's text, then the snapshot.
+            self.assertEqual([block["type"] for block in blocks], ["text", "image", "text", "text"])
+            self.assertEqual([block["data"] for block in blocks if block["type"] == "image"], ["QUJD"])
+            self.assertTrue(blocks[-1]["text"].startswith("<HISTORY"))
+            self.assertIn("what colour", blocks[-1]["text"])
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_JSON", None)
+            os.environ.pop("FAKE_AGY_NO_SESSION", None)
+
+    def test_a_failed_load_without_snapshot_budget_sends_the_image_alone(self) -> None:
+        """An empty render adds no text block: the prompt stays preamble plus image."""
+        os.environ["FAKE_AGY_ECHO_BLOCKS"] = "1"
+        try:
+            client = self._client()
+            messages = [_image_message()]
+            first = client.chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, stream=False
+            )
+            self.assertEqual(first.choices[0].message.content, "blocks:text,image,text")
+            messages.append({"role": "assistant", "content": "a red pixel"})
+            self._drop_the_warm_session()
+            os.environ["FAKE_AGY_NO_SESSION"] = "1"
+            os.environ["AGY_MAX_SNAPSHOT_BYTES"] = "0"
+            messages.append(_image_message(text="", url=OTHER_DATA_URL))
+            second = self._client().chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, stream=False
+            )
+            self.assertEqual(second.choices[0].message.content, "blocks:text,image")
+        finally:
+            for name in ("FAKE_AGY_ECHO_BLOCKS", "FAKE_AGY_NO_SESSION", "AGY_MAX_SNAPSHOT_BYTES"):
+                os.environ.pop(name, None)
+
+    def test_an_unusable_image_turn_answers_instead_of_raising(self) -> None:
+        """A skipped image leaves nothing to send: reply, and keep the session state."""
+        os.environ["FAKE_AGY_ECHO_IMAGES"] = "1"
+        references = {
+            "remote url": "https://example.com/pixel.png",
+            "broken file": "/definitely/not/here/pixel.png",
+            "unreadable file": "/tmp",
+            "signature only": "file://[bad/pixel.png",
+            "path with a nul": "file:///tmp/pixel%00.png",
+        }
+        try:
+            for label, reference in references.items():
+                with self.subTest(label):
+                    client = self._client()
+                    messages = [
+                        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": reference}}]}
+                    ]
+                    response = client.chat.completions.create(
+                        model="gemini-3.8-flash-low", messages=messages, stream=False
+                    )
+                    self.assertEqual(response.choices[0].finish_reason, "stop")
+                    text = response.choices[0].message.content
+                    self.assertIn("image", text)
+                    self.assertIn("Nothing was sent", text)
+                    self.assertNotIn("images:", text)  # the fake was never prompted
+                    # Nothing was consumed: the next real turn still seeds the preamble.
+                    messages.append(_image_message(text="how about now?"))
+                    follow = client.chat.completions.create(
+                        model="gemini-3.8-flash-low", messages=messages, stream=False
+                    )
+                    self.assertEqual(follow.choices[0].message.content, "images:1")
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_IMAGES", None)
+
+    def test_two_image_only_openings_do_not_share_a_native_session(self) -> None:
+        """With no Hermes session id, the opening picture names the conversation.
+
+        The second request is a new conversation, so it seeds the preamble again.
+        A shared native session would answer the second picture with the first one
+        still in context, and send no preamble.
+        """
+        from unittest import mock
+
+        os.environ["FAKE_AGY_ECHO_BLOCKS"] = "1"
+        with mock.patch.dict(os.environ):
+            for name in ("HERMES_SESSION_ID", "HERMES_SESSION_KEY"):
+                os.environ.pop(name, None)
+            try:
+                client = self._client()
+                messages = [_image_message(text="", url=DATA_URL)]
+                first = client.chat.completions.create(
+                    model="gemini-3.8-flash-low", messages=messages, stream=False
+                )
+                self.assertEqual(first.choices[0].message.content, "blocks:text,image")
+                second = client.chat.completions.create(
+                    model="gemini-3.8-flash-low",
+                    messages=[_image_message(text="", url=OTHER_DATA_URL)],
+                    stream=False,
+                )
+                self.assertEqual(second.choices[0].message.content, "blocks:text,image")
+            finally:
+                os.environ.pop("FAKE_AGY_ECHO_BLOCKS", None)
+
+    def test_a_spilled_prompt_keeps_its_image_block(self) -> None:
+        """The oversized text becomes a file handoff; the image stays an image block."""
+        os.environ["FAKE_AGY_ECHO_JSON"] = "1"
+        try:
+            client = self._client()
+            big = "look at this, plus " + ("filler line for the long message\n" * 9000)
+            self.assertGreater(len(big.encode()), 180_000)
+            response = client.chat.completions.create(
+                model="gemini-3.8-flash-low",
+                messages=[_image_message(text=big)],
+                stream=False,
+            )
+            blocks = json.loads(response.choices[0].message.content)
+            self.assertEqual([block["type"] for block in blocks], ["text", "image", "text"])
+            self.assertEqual(blocks[1], TINY_BLOCK)
+            spilled = blocks[2]["text"]
+            self.assertIn("read_file", spilled)
+            self.assertIn("inbound/", spilled)
+            self.assertNotIn("filler line for the long message", spilled)
+            inbound = Path(os.environ["HERMES_HOME"]) / "cache" / "agy-bridge" / "inbound"
+            self.assertEqual(list(inbound.glob("*.txt")), [])
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_JSON", None)
 
     def test_stream_shapes(self) -> None:
         client = self._client()

@@ -100,3 +100,23 @@ Expected output: `HERMES_YOLO_OK`. Telemetry records `session_new`, then
 
 The non-bypass path is covered by unit tests: `default` mode and the configured
 `native_policy` apply, so `routed` denies native shell and edit tools.
+
+## User images
+
+`agy` receives images as native ACP image blocks, not as file paths. A live
+check with a one-pixel PNG:
+
+```bash
+hermes chat --oneshot \
+  -q "What colour is the single pixel in this image? Reply with one of: red, green, blue, magenta, yellow." \
+  --image /tmp/px7a2e.png \
+  --provider agy -m gemini-3.8-flash-low
+```
+
+The assistant answered `magenta`, which matches the file. Telemetry recorded
+`turn_start` with `images: 1`, proving the image block reached the ACP prompt.
+The file name did not contain a colour hint.
+
+`provider.model_capabilities` marks the base models as vision capable so
+Hermes' `image_input_mode: auto` chooses native image parts. The provider-wide
+`supports_vision` flag alone does not control user attachments.

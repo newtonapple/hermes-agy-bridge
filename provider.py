@@ -16,6 +16,22 @@ from providers.base import ProviderProfile
 from . import models as model_catalog
 
 
+def _vision_capabilities() -> dict[str, dict[str, bool]]:
+    """Per-model vision for Hermes' image routing.
+
+    The provider-wide ``supports_vision`` flag is not consulted for user
+    attachments. ``model_capabilities`` is the seam that reaches
+    ``agent/models_dev`` and makes ``image_input_mode: auto`` choose native
+    image parts instead of the text describe path.
+    """
+    capabilities: dict[str, dict[str, bool]] = {}
+    for model_id, _label in model_catalog.FALLBACK_MODELS:
+        capabilities[model_id] = {"supports_vision": True}
+        for level in ("low", "medium", "high", "xhigh"):
+            capabilities[f"{model_id}-{level}"] = {"supports_vision": True}
+    return capabilities
+
+
 def _binary() -> str:
     return os.environ.get("AGY_BIN", "").strip() or "agy"
 
@@ -145,8 +161,10 @@ agy = AgyProfile(
     base_url="acp://agy",
     auth_type="external_process",
     supports_streaming=True,
-    # The bridge forwards text only in v1; do not advertise image support.
-    supports_vision=False,
+    # User images ride ACP image blocks. Tool-result images are not forwarded.
+    supports_vision=True,
+    supports_vision_tool_messages=False,
+    model_capabilities=_vision_capabilities(),
     process_command=_binary(),
     process_args=("acp", "--stdio"),
     process_command_env_vars=("AGY_BIN",),

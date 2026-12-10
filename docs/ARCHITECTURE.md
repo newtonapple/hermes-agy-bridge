@@ -35,6 +35,10 @@
      `<HISTORY>` snapshot.
 4. On a fresh native session the prompt starts with the Hermes system prompt
    and the bridge instructions. A warm session gets only the new text.
+   Images attached to the newest user message ride as ACP
+   `{"type":"image","data":...,"mimeType":...}` blocks before the text. History
+   and recovery snapshots never replay images, and tool-result images are not
+   forwarded.
 5. The client waits for one of two outcomes:
    - a new parked bridge call, which becomes a real Hermes tool call and ends
      the assistant message with `finish_reason="tool_calls"`;
