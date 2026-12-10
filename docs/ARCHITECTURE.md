@@ -102,13 +102,16 @@ token. `agy` reaches it through the `mcpServers` entry in `session/new` and
 read tools are allowed. Mutating tools depend on the mode. Bridge calls are
 allowed in every mode because Hermes decides what those tools may do.
 
-Hermes' approval state is a second input. `--yolo`, `/yolo` and
-`approvals.mode: off` select agy's real `auto` ACP mode and answer native
-permission requests with allow. Outside bypass, the configured `mode` and
-`native_policy` apply. The check runs at the start of each turn and on each
-permission request, so a mid-session toggle affects the next turn and later
-requests. The plugin never sends a config request from inside the permission
-handler because the ACP server is waiting for that response.
+Hermes' approval state is a second input. Off, `/yolo` and `--yolo` select
+agy's real `auto` ACP mode and answer native permission requests with allow.
+Outside bypass, the configured `mode` and `native_policy` apply. The check runs
+at the start of each turn and on each permission request, so a mid-session
+toggle affects the next turn and later requests. The plugin never sends a
+config request from inside the permission handler because the ACP server is
+waiting for that response.
+
+The full state matrix, Smart's difference from agy `auto`, and the limits that
+survive bypass are in [PERMISSIONS.md](PERMISSIONS.md).
 
 ## Recovery
 
