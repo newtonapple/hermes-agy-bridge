@@ -1,0 +1,1141 @@
+"""OpenAI-client facade over one warm `agy acp` conversation.
+
+Each Hermes conversation owns one ACP child, one ACP session and one
+loopback MCP server. A turn sends only the delta (latest user message, or a
+tool result that settles a parked bridge call); the native transcript lives
+inside `agy` and is resumed with ``session/load``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import hashlib
+import json
+import os
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+from .acp.session import AcpSession, INITIALIZE_PARAMS, PromptResult, Turn
+from .acp.transport import AcpClosed, AcpError, AcpTimeout, AcpTransport
+from .bridge.directives import final_text_guard, find_directives, preserve_directives
+from .bridge.native_policy import NativePolicy
+from .bridge.server import BridgeServer
+from .bridge.calls import BridgeCallStore
+from .bridge.catalog import Catalog
+from .config import AgyConfig, cache_dir, load_config
+from .history.projection import classify_turn, latest_user_text
+from .history.snapshots import render_snapshot
+from .models import (
+    DEFAULT_THOUGHT_LEVEL,
+    cached_available_models,
+    effort_to_level,
+    normalize_model_id,
+    probe_models,
+    record_available_models,
+    resolve_model,
+    split_level,
+)
+from .openai_shapes import (
+    completion_response,
+    finish_chunk,
+    text_delta,
+    tool_call_chunks,
+    usage_chunk,
+)
+from .runtime.process_pool import ProcessPool
+from .runtime.session_store import SessionRecord, SessionStore
+from .runtime.telemetry import Telemetry
+
+PROFILE = "agy"
+PLACEHOLDER_MODEL = "gemini-4-neon-medium"
+# agy truncates a single ACP prompt at ~190 KB (observed live; it reports the
+# omission). Anything larger is handed to agy as a native-read file instead.
+MAX_PROMPT_BYTES = 180_000
+MCP_SERVER_NAME = "hermes"
+_META_TOOLS = ("hermes_tool_search", "hermes_tool_info", "hermes_tool_call")
+_INTERNAL_HIDDEN = frozenset(_META_TOOLS) | {
+    "agy_doctor",
+    # Hermes' own tool-discovery meta-tools. Exposing them to agy causes
+    # circular bridge round trips; agy uses hermes_tool_search/info instead.
+    "tool_call",
+    "tool_search",
+    "tool_describe",
+}
+
+_BRIDGE_INSTRUCTIONS = """\
+You are the active model behind Hermes. Hermes tools are exposed through the MCP server "hermes":
+- Direct MCP tools on server "hermes" (call them with `call_mcp_tool`: ServerName "hermes",
+  ToolName the exact name below): {direct}
+- Any other Hermes tool: `hermes_tool_search` to find it, `hermes_tool_info` for its schema, then
+  `hermes_tool_call` with {{"name": ..., "arguments_json": "{{...}}"}}. Do not call Hermes'
+  internal `tool_search`/`tool_describe`/`tool_call` tools.
+Use Hermes tools for anything that must appear to the user (widgets, files, delegation, web).
+Read-only native tools are fine. Mutating native tools may be denied; use the equivalent Hermes
+tool instead and do not retry a denied native action.
+If a tool result contains `directive` or `media_tag`, put that exact line alone on its own line in
+your final answer. Never paste raw JSON from a widget tool.
+Never replay the Hermes transcript; answer from the current turn and your native history."""
+
+_PREAMBLE = """\
+System instructions from the host application (follow them):
+{system}
+
+Tool bridge:
+{bridge}"""
+
+
+def _effective_timeout(value: Any, default: float) -> float:
+    if isinstance(value, (int, float)) and value > 0:
+        return float(value)
+    candidates = [getattr(value, attr, None) for attr in ("read", "write", "connect", "pool")]
+    for candidate in candidates:
+        if isinstance(candidate, (int, float)) and candidate > 0:
+            return float(candidate)
+    return float(default)
+
+
+def _resolve_cwd() -> str:
+    try:
+        from agent.runtime_cwd import resolve_agent_cwd
+
+        return str(resolve_agent_cwd())
+    except Exception:
+        return os.getcwd()
+
+
+def _session_env(name: str) -> str:
+    try:
+        from gateway.session_context import bound_session_env, get_session_env
+
+        try:
+            bound = str(bound_session_env(name) or "").strip()
+        except Exception:
+            bound = ""
+        return bound or str(get_session_env(name, "") or "").strip()
+    except Exception:
+        return str(os.environ.get(name, "") or "").strip()
+
+
+def _delegated_child() -> bool:
+    try:
+        from agent.delegation_context import is_delegated_child_context
+
+        return bool(is_delegated_child_context())
+    except Exception:
+        return False
+
+
+def _render_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    if isinstance(content, dict) and isinstance(content.get("text"), str):
+        return content["text"]
+    return str(content)
+
+
+def conversation_key(messages: list[dict], cwd: str) -> str:
+    """Stable identity for one Hermes conversation; "" means stateless."""
+    if _delegated_child():
+        child_id = _session_env("HERMES_SESSION_ID")
+        if child_id:
+            return "delegated:" + child_id
+        # No own id: any key could be shared with the parent or a sibling.
+        material = f"{cwd}\0{_render_text((messages[0] or {}).get('content')) if messages else ''}"
+        return "" if not material else "anon:" + hashlib.sha256(material.encode()).hexdigest()[:32]
+    identity = _session_env("HERMES_SESSION_KEY") or _session_env("HERMES_SESSION_ID")
+    if identity:
+        profile = os.environ.get("HERMES_PROFILE", "").strip() or os.environ.get("HERMES_HOME", "").strip()
+        return f"hermes:{profile}:{identity}" if profile else "hermes:" + identity
+    opening: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "").strip().lower()
+        if role in {"assistant", "tool"}:
+            break
+        if role not in {"system", "context", "user"}:
+            continue
+        opening.append(f"{role}\0{_render_text(message.get('content'))}")
+        if role == "user":
+            break
+    if not opening:
+        return ""
+    return "sha256:" + hashlib.sha256((f"{cwd}\0" + "\0".join(opening)).encode()).hexdigest()
+
+
+def _system_text(messages: list[dict], limit: int = 12000) -> str:
+    parts: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if str(message.get("role") or "").strip().lower() != "system":
+            continue
+        text = _render_text(message.get("content")).strip()
+        if text:
+            parts.append(text)
+        if sum(len(p) for p in parts) >= limit:
+            break
+    return "\n\n".join(parts)[:limit]
+
+
+def _usage_payload(usage: dict[str, Any], context_used: int = 0) -> dict[str, int]:
+    """OpenAI-shaped usage with agy's live occupancy as the context total.
+
+    ACP ``PromptResponse.usage`` sums input/cache/output over every inference
+    of a multi-step turn, so its total is billing, not context length. The
+    ``usage_update.used`` frame is the live occupancy (the reference bridge
+    does the same substitution for pi, issue #12). Hermes uses
+    ``prompt_tokens`` for compaction, so give it occupancy minus output.
+    """
+    prompt = int(usage.get("inputTokens") or 0)
+    completion = int(usage.get("outputTokens") or 0)
+    total = int(usage.get("totalTokens") or (prompt + completion))
+    if context_used > 0:
+        prompt = max(0, int(context_used) - completion)
+        total = int(context_used)
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "prompt_tokens_details": {"cached_tokens": int(usage.get("cachedReadTokens") or 0)},
+        "thought_tokens": int(usage.get("thoughtTokens") or 0),
+    }
+
+
+def _mcp_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+class Conversation:
+    """One warm native conversation: transport, ACP session, loopback bridge."""
+
+    def __init__(
+        self,
+        *,
+        key: str,
+        profile: str,
+        cwd: str,
+        config: AgyConfig,
+        pool: ProcessPool,
+        store: SessionStore,
+        telemetry: Telemetry,
+        command: str,
+        args: list[str],
+    ) -> None:
+        self.key = key
+        self.profile = profile
+        self.cwd = cwd
+        self.config = config
+        self.pool = pool
+        self.store = store
+        self.telemetry = telemetry
+        self.command = command
+        self.args = args
+        self.lock = threading.RLock()
+        self.calls = BridgeCallStore(config.bridge_park_timeout)
+        self.catalog = Catalog([], direct_names=config.direct_tools, hidden=_INTERNAL_HIDDEN)
+        self.server = BridgeServer(self.catalog, self.calls)
+        self.server.start()
+        self.transport = pool.get(self.pool_key, cwd)
+        self.session: AcpSession | None = None
+        self.prompt: Turn | None = None
+        self.prompt_started_at = 0.0
+        self.text_parts: list[str] = []
+        self.text_cursor = 0
+        self.emitted_calls: set[str] = set()
+        self.pending_directives: list[str] = []
+        self.last_native = None
+        self.context_used = 0
+        self.spill_files: list[Any] = []
+        self.turn_count = 0
+        self.current_model = ""
+        self.current_level = ""
+        #: Base id of the applied selection, and the option-snapshot version it
+        #: was applied against (see apply_model's reuse guard).
+        self.current_base = ""
+        self.selection_generation = 0
+        self.record_key = hashlib.sha256(f"{profile}\0{key}".encode()).hexdigest()
+        self.session_fresh = False
+        self.policy = NativePolicy(config.policy)
+        self._initialized = False
+        self.needs_snapshot = False
+
+    @property
+    def pool_key(self) -> str:
+        return f"{self.profile}:{hashlib.sha256(self.key.encode()).hexdigest()[:24]}"
+
+    # ── session ────────────────────────────────────────────────
+
+    def _on_update(self, update: dict[str, Any]) -> None:
+        from .acp.events import classify_update
+
+        event = classify_update(update)
+        if event.kind == "text" and event.text:
+            self.text_parts.append(event.text)
+        elif event.kind == "native_tool" and event.native is not None:
+            self.telemetry.emit(
+                "native_tool", tool=event.native.name, status=event.native.status
+            )
+            if event.native.name and event.native.name != "call_mcp_tool":
+                self.last_native = event.native
+        elif event.kind == "usage":
+            from .models import record_context_size
+
+            record_context_size(event.usage.get("size"), self.current_model)
+            self.context_used = int(event.usage.get("used") or 0)
+            self.telemetry.emit(
+                "usage", used=int(event.usage.get("used") or 0), size=int(event.usage.get("size") or 0)
+            )
+
+    def _on_request(self, message: dict[str, Any]) -> Any:
+        if message.get("method") == "session/request_permission":
+            params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            return self.policy.permission_response(params)
+        return {}
+
+    def _bind_transport(self) -> None:
+        self.transport.set_request_handler(self._on_request)
+        self.transport.set_notification_handler(None)
+
+    def _mcp_servers(self) -> list[dict[str, Any]]:
+        entry = self.server.info if isinstance(getattr(self.server, "info", None), dict) else self.server.start()
+        return [dict(entry)]
+
+    def _ensure_initialized(self) -> None:
+        if self._initialized:
+            return
+        self.transport.request("initialize", INITIALIZE_PARAMS, timeout=60.0)
+        self._initialized = True
+
+    def ensure_session(self) -> AcpSession:
+        if self.session is not None and getattr(self.transport, "alive", True):
+            return self.session
+        if self.session is not None:
+            # The child died under a live session; the durable record still lets
+            # the next turn resume it on a fresh child.
+            self.session = None
+            self._initialized = False
+        if not getattr(self.transport, "alive", True):
+            self.transport = self.pool.get(self.pool_key, self.cwd)
+            self._initialized = False
+        self._bind_transport()
+        self._ensure_initialized()
+        record = self.store.load(self.profile, self.record_key) if self.record_key else None
+        session: AcpSession | None = None
+        if record is not None and record.native_session_id:
+            try:
+                session = AcpSession.load(
+                    self.transport,
+                    record.native_session_id,
+                    cwd=self.cwd,
+                    mcp_servers=self._mcp_servers(),
+                )
+                self.session_fresh = False
+                self._seed_available_models(session)
+                self._restore_resume_selection(session, record)
+                self.telemetry.emit("session_resumed")
+            except AcpError as exc:
+                self.telemetry.emit("session_resume_failed", code=getattr(exc, "code", 0))
+                self.store.delete(self.profile, self.record_key)
+                self.needs_snapshot = True
+                session = None
+        if session is None:
+            session = AcpSession.new(self.transport, cwd=self.cwd, mcp_servers=self._mcp_servers())
+            self.session_fresh = True
+            self.current_model = ""
+            self.current_level = ""
+            self.current_base = ""
+            self.selection_generation = session.config_generation
+            # The composite siblings this server offers are its own answer, so
+            # the thinking-level axis can resolve them later, including after a
+            # resume, where ``session/load`` reports no catalog at all.
+            record_available_models(session.models, command=self.command, args=self.args)
+            self.telemetry.emit("session_new")
+        session.set_listener(self._on_update)
+        self.session = session
+        if self.config.mode and session.config_value("mode") != self.config.mode:
+            session.set_mode(self.config.mode)
+        return session
+
+    def _restore_resume_selection(self, session: AcpSession, record: SessionRecord) -> None:
+        """What this session runs, from the server first and the record second.
+
+        ``session/load`` reports the base id and the thinking level the runtime
+        names; that is the live truth and wins. An axis the report leaves blank
+        falls back to the saved composite suffix, then to the persisted applied
+        level, the suffix is the sole witness of a level the option list lacks,
+        such as ``-xhigh``. ``current_model`` is the composite the catalog
+        actually lists, because naming a sibling the runtime never offered would
+        make the reuse guard compare against an id the server cannot have.
+
+        The guard is armed only on a snapshot that agrees with the restored
+        state; a report that contradicts the record leaves it disarmed so the
+        next explicit request is sent.
+        """
+        reported_model, reported_level, generation = session.selection_snapshot()
+        saved_base, saved_level = split_level(record.model)
+        self.current_base = reported_model or saved_base or record.model
+        self.current_level = reported_level or saved_level or record.thinking
+        named = (
+            f"{self.current_base}-{self.current_level}"
+            if self.current_base and self.current_level
+            else ""
+        )
+        self.current_model = (
+            named if named and named in set(self._offered(session)) else self.current_base
+        )
+        self.selection_generation = (
+            generation
+            if self._snapshot_agrees(
+                (reported_model, reported_level, generation),
+                base=self.current_base,
+                level=self.current_level,
+            )
+            else -1
+        )
+
+    def _seed_available_models(self, session: AcpSession) -> None:
+        """Fill a resumed session's omitted ``availableModels`` with verified rows.
+
+        ``session/load`` reports no catalog. The persisted sibling set is the one
+        the server itself listed; with nothing persisted, one live probe asks
+        again, so an explicit ``-xhigh`` (base id, or a thinking level the server
+        does not offer) still resolves against what the runtime publishes
+        instead of collapsing onto a config option.
+        """
+        if session.models:
+            return
+        rows = cached_available_models(self.command, self.args)
+        if not rows:
+            try:
+                rows = probe_models(self.command, self.args, cwd=self.cwd).available_rows
+            except Exception:  # noqa: BLE001 - a cold CLI must not fail the turn
+                rows = []
+        session.models = [{"modelId": row["id"], "name": row["label"]} for row in rows]
+
+    def _offered(self, session: AcpSession) -> list[str]:
+        ids = [
+            str(entry.get("modelId") or entry.get("value") or "").strip()
+            for entry in session.models
+        ]
+        return [model_id for model_id in ids if model_id]
+
+    @staticmethod
+    def _snapshot_agrees(
+        snapshot: tuple[str, str, int], *, base: str, level: str
+    ) -> bool:
+        """True when a snapshot's reported model and level agree with a selection.
+
+        A value the runtime never reports (no ``thought_level`` option) cannot
+        disagree, so it is not evidence of a change.
+        """
+        reported_model, reported_level, _generation = snapshot
+        if reported_model and reported_model != base:
+            return False
+        if reported_level and reported_level != level:
+            return False
+        return True
+
+    def _selection_still_mine(self, session: AcpSession) -> bool:
+        """True while the session still reports what this conversation applied.
+
+        A ``config_option_update`` can move the selection on its own (the user
+        changed it in ``agy``, a mode switch echoed a new option list). The
+        snapshot is the only witness, so a version that never confirmed the
+        selection leaves the guard disarmed and the next explicit request goes
+        out again.
+        """
+        snapshot = session.selection_snapshot()
+        if snapshot[2] == self.selection_generation:
+            return True
+        return self._snapshot_agrees(
+            snapshot, base=self.current_base, level=self.current_level
+        )
+
+    def apply_model(self, session: AcpSession, requested: str, effort: str) -> None:
+        """Select the server's exact id for a base model + Hermes thinking level.
+
+        An explicit ``reasoning_effort`` wins for a base id; with none, the
+        configured ``thought_level`` stands, then the session's reported level,
+        then the level this conversation last applied, then
+        ``DEFAULT_THOUGHT_LEVEL``, the level a fresh ``agy`` session opens at.
+        Never a forced ``high``. A composite request keeps its own level exactly,
+        including when the catalog lists only its base row.
+        """
+        offered = self._offered(session)
+        level = (
+            effort_to_level(effort)
+            or self.config.thought_level
+            or session.config_value("thought_level")
+            # A runtime with no ``thought_level`` option reports nothing here, so
+            # the selection it accepted is the only record of the current level.
+            or self.current_level
+            or DEFAULT_THOUGHT_LEVEL
+        )
+        resolved = resolve_model(requested, offered, effort=level) if offered else ""
+        if not resolved:
+            resolved = requested if requested and not offered else ""
+        if not resolved:
+            return
+        _folded_base, sibling_level = split_level(resolved)
+        # Keep the server's exact spelling (dots, not the folded alias).
+        base = resolved[: -(len(sibling_level) + 1)] if sibling_level else resolved
+        requested_base, requested_level = split_level(normalize_model_id(requested))
+        # A composite id carries its own level. When the catalog lists only the
+        # base row, that suffix is still the request: it outranks a Hermes effort
+        # that disagrees with it, and the config options are the fallback path.
+        # The server's own spelling (dots and all) is what goes on the wire, so
+        # the comparison folds both sides.
+        own_level = requested_level if requested_base == normalize_model_id(base) else ""
+        target_level = sibling_level or own_level or (level if resolved == base else "")
+        if resolved == self.current_model and target_level == self.current_level:
+            if self._selection_still_mine(session):
+                return
+        applied = False
+        accepted_level = target_level
+        if sibling_level:
+            # A composite selection is the xhigh path: the id carries the level
+            # the ``thought_level`` option refuses.
+            # The pre-request snapshot version: sync_model_selection folds the
+            # choice in only while the snapshot has not moved since.
+            generation = session.selection_snapshot()[2]
+            applied = session.set_model(resolved)
+            if applied:
+                # ``set_model`` answers with an empty result; fold the choice
+                # into the option snapshot so an effort-less follow-up keeps this
+                # level instead of reverting to the one the server last reported.
+                session.sync_model_selection(
+                    base=base, level=sibling_level, generation=generation
+                )
+        if not applied:
+            applied = session.set_config("model", base or resolved)
+            if applied and target_level:
+                accepted_level = self._apply_thought_level(session, target_level)
+        if applied:
+            self.current_model = resolved
+            # The level the server took, not the one that was asked for: an
+            # xhigh that fell back to high must not be remembered as xhigh.
+            self.current_level = accepted_level
+            self.current_base = base
+            # Arm the reuse guard only on a snapshot that confirms this selection.
+            # An update delivered while the request was in flight reports
+            # something else, so no snapshot version matches, the guard stays
+            # disarmed, and the next explicit request is sent again.
+            snapshot = session.selection_snapshot()
+            self.selection_generation = (
+                snapshot[2]
+                if self._snapshot_agrees(snapshot, base=base, level=accepted_level)
+                else -1
+            )
+            self.telemetry.emit("model_selected", model=resolved)
+            if self.record_key:
+                self.store.save(
+                    self.profile,
+                    self.record_key,
+                    SessionRecord(
+                        native_session_id=session.session_id,
+                        model=resolved,
+                        thinking=accepted_level,
+                        mode=self.config.mode,
+                        created_at=time.time(),
+                        last_turn_at=time.time(),
+                    ),
+                )
+
+    def _apply_thought_level(self, session: AcpSession, level: str) -> str:
+        """Write the thinking level and return the one the server accepted.
+
+        ``xhigh`` is not an offered level on a runtime whose list stops at
+        ``high``: it rides as a composite id, and the offered ceiling is the next
+        best thing. Nothing confirmed returns the server's own report, which may
+        well be ``""``: a level nobody accepted is not remembered as one.
+        """
+        if session.set_config("thought_level", level):
+            return level
+        if level == "xhigh" and session.set_config("thought_level", "high"):
+            return "high"
+        return session.selection_snapshot()[1]
+
+    # ── prompt building ────────────────────────────────────────
+
+    @staticmethod
+    def _is_continue_nudge(messages: list[dict]) -> bool:
+        """Hermes nudging an empty turn: the last real message is our assistant text."""
+        last: dict | None = None
+        for message in reversed(messages):
+            if not isinstance(message, dict):
+                continue
+            if str(message.get("role") or "").strip().lower() not in {"user", "assistant", "tool"}:
+                continue
+            last = message
+            break
+        if last is None or str(last.get("role") or "").strip().lower() != "assistant":
+            return False
+        if last.get("tool_calls"):
+            return False
+        return bool(_render_text(last.get("content")).strip())
+
+    def _continue_turn(self, session: AcpSession, timeout: float) -> dict[str, Any]:
+        self.prompt = session.prompt(
+            [{"type": "text", "text": "Continue from where you left off and give the final answer."}]
+        )
+        self.prompt_started_at = time.monotonic()
+        self.turn_count += 1
+        self.telemetry.emit("turn_start", prompt_bytes=64, fresh=False, nudge=True)
+        return self._await_turn(self.prompt, timeout)
+
+    def _bridge_block(self) -> str:
+        rows: list[str] = []
+        for name in self.catalog.direct_names:
+            spec = self.catalog.resolve(name)
+            description = (spec.description if spec is not None else "").strip().splitlines()
+            first = description[0][:140] if description else ""
+            rows.append(f"{name}: {first}" if first else name)
+        direct = "; ".join(rows) or "none"
+        return _BRIDGE_INSTRUCTIONS.format(direct=direct)
+
+    def _seed_blocks(self, messages: list[dict], text: str) -> list[dict[str, Any]]:
+        system = _system_text(messages)
+        preamble = _PREAMBLE.format(system=system or "(none)", bridge=self._bridge_block())
+        return [
+            {"type": "text", "text": preamble},
+            {"type": "text", "text": text},
+        ]
+
+    def _new_session(self) -> AcpSession:
+        if self.session is not None:
+            try:
+                self.session.close()
+            except AcpError:
+                pass
+        self.session = None
+        self.session_fresh = False
+        self.turn_count = 0
+        self.current_model = ""
+        self.current_level = ""
+        self.current_base = ""
+        if self.record_key:
+            self.store.delete(self.profile, self.record_key)
+        return self.ensure_session()
+
+    def _recover(self, messages: list[dict], text: str) -> Turn:
+        snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
+        session = self._new_session()
+        self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
+        blocks = self._seed_blocks(messages, text)
+        blocks.append({"type": "text", "text": snapshot})
+        self.prompt = session.prompt(blocks)
+        self.prompt_started_at = time.monotonic()
+        return self.prompt
+
+    # ── turn ───────────────────────────────────────────────────
+
+    def run(
+        self,
+        *,
+        messages: list[dict],
+        tools: list[dict],
+        model: str,
+        effort: str,
+        timeout: float,
+    ) -> dict[str, Any]:
+        with self.lock:
+            self.last_native = None
+            self.context_used = 0
+            # A follow-up request may omit ``tools``; keep the live catalog so
+            # meta-tool validation never falls back to an empty set.
+            if tools:
+                self.catalog = Catalog(tools, direct_names=self.config.direct_tools, hidden=_INTERNAL_HIDDEN)
+                _set_catalog(self.server, self.catalog)
+            session = self.ensure_session()
+            self.apply_model(session, model, effort)
+
+            action = classify_turn(messages, {call.call_id for call in self.calls.pending()})
+            if (
+                action.kind == "recover"
+                and self.turn_count > 0
+                and self.session is not None
+                and self._is_continue_nudge(messages)
+            ):
+                return self._continue_turn(session, timeout)
+
+            if action.kind == "resolve_tool":
+                text = preserve_directives(action.result)
+                self.pending_directives.extend(find_directives(text))
+                self.calls.resolve(action.call_id, _mcp_result(text))
+                self.emitted_calls.discard(action.call_id)
+                turn = self.prompt
+                if turn is None or turn.done:
+                    # A late tool result still has to reach the model, even when
+                    # the parked call already timed out and the turn completed.
+                    late_text = (
+                        action.result
+                        if action.kind == "resolve_tool"
+                        else latest_user_text(messages)
+                    )
+                    turn = self._recover(messages, late_text)
+            elif action.kind == "recover":
+                turn = self._recover(messages, self._spill_text(action.text))
+            else:
+                if self.prompt is not None and not self.prompt.done:
+                    self._abandon_calls("superseded by a new user turn")
+                    session.cancel()
+                    try:
+                        self.prompt.wait(timeout=2.0)
+                    except AcpError:
+                        pass
+                    self.prompt = None
+                fresh = self.session_fresh
+                self.session_fresh = False
+                prompt_text = self._spill_text(action.text)
+                blocks = self._seed_blocks(messages, prompt_text) if fresh else [
+                    {"type": "text", "text": prompt_text}
+                ]
+                if self.needs_snapshot:
+                    # The native session was unrecoverable: seed this fresh
+                    # session with a bounded snapshot, never the full transcript.
+                    snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
+                    blocks.append({"type": "text", "text": snapshot})
+                    self.needs_snapshot = False
+                    self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
+                if not action.text:
+                    raise AcpError("agy bridge: no user message to send")
+                self.prompt = session.prompt(blocks)
+                self.prompt_started_at = time.monotonic()
+                self.turn_count += 1
+                turn = self.prompt
+                self.telemetry.emit(
+                    "turn_start",
+                    prompt_bytes=sum(len(str(block.get("text") or "")) for block in blocks),
+                    fresh=fresh,
+                )
+
+            return self._await_turn(turn, timeout)
+
+    def _await_turn(self, turn: Turn, timeout: float) -> dict[str, Any]:
+        deadline = time.monotonic() + max(1.0, timeout)
+        while True:
+            if turn.done:
+                result: PromptResult = turn.wait(timeout=5.0)
+                pending_directives = list(self.pending_directives)
+                text = self._take_text(finish=True)
+                if not text.strip():
+                    text = self._native_fallback()
+                self.prompt = None
+                self.session_fresh = False
+                self._drop_spills()
+                if self.session is not None and self.record_key:
+                    self.store.save(
+                        self.profile,
+                        self.record_key,
+                        SessionRecord(
+                            native_session_id=self.session.session_id,
+                            model=self.current_model,
+                            # Keep the level: a resume with no ``thought_level``
+                            # option reads it back as the session's current one.
+                            thinking=self.current_level,
+                            mode=self.config.mode,
+                            created_at=time.time(),
+                            last_turn_at=time.time(),
+                        ),
+                    )
+                usage = _usage_payload(result.usage, self.context_used)
+                self.telemetry.emit("turn_end", stop=result.stop_reason, output=usage["completion_tokens"])
+                guarded = final_text_guard(text, pending_directives) if pending_directives else text
+                self.pending_directives = []
+                return {
+                    "text": guarded,
+                    "tool_calls": [],
+                    "finish_reason": _finish_reason(result.stop_reason),
+                    "usage": usage,
+                }
+            pending = [call for call in self.calls.pending() if call.call_id not in self.emitted_calls]
+            if pending:
+                call = pending[0]
+                self.emitted_calls.add(call.call_id)
+                text = self._take_text()
+                self.telemetry.emit("bridge_tool", tool=call.tool_name)
+                return {
+                    "text": text,
+                    "tool_calls": [
+                        {"id": call.call_id, "name": call.tool_name, "arguments": call.arguments}
+                    ],
+                    "finish_reason": "tool_calls",
+                    "usage": _usage_payload({}, self.context_used),
+                }
+            if time.monotonic() > deadline:
+                if self.session is not None:
+                    self.session.cancel()
+                raise AcpTimeout(f"agy turn exceeded {timeout:g}s")
+            time.sleep(0.05)
+
+    def _spill_text(self, text: str) -> str:
+        """Replace an oversized prompt with a small native-read instruction.
+
+        agy drops bytes past its single-prompt cap; a file handoff preserves the
+        whole message and lets agy page through it with its own read tool.
+        """
+        if len(text.encode("utf-8")) <= MAX_PROMPT_BYTES:
+            return text
+        directory = cache_dir() / "inbound"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            name = hashlib.sha256(text.encode("utf-8")).hexdigest()[:20]
+            path = directory / f"{name}.txt"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            self.spill_files.append(path)
+        except OSError:
+            return text
+        return (
+            f"The user's full message is in the file {path}. Read it with your native "
+            "read_file tool (use offset/limit to page through it), then carry out the "
+            "request at the end of the file. Do not ask the user to resend it."
+        )
+
+    def _drop_spills(self) -> None:
+        for path in self.spill_files:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        self.spill_files.clear()
+
+    def _native_fallback(self) -> str:
+        """Text for a turn that ended after a native step with no assistant message.
+
+        agy can end silently after a denied/failed native tool (its output is a
+        tool update, not a text chunk). Hermes would otherwise report "no reply".
+        """
+        native = self.last_native
+        self.last_native = None
+        if native is None:
+            return ""
+        if native.status in {"failed", "denied", "rejected"} and self.policy.decide(native.name) == "deny":
+            return self.policy.deny_reason(native.name)
+        if native.output.strip():
+            return native.output.strip()
+        if native.status in {"failed", "denied", "rejected"}:
+            return f"Native `{native.name}` {native.status}."
+        return ""
+
+    def _abandon_calls(self, reason: str) -> None:
+        for call in list(self.calls.pending()):
+            try:
+                self.calls.abandon(call.call_id, reason)
+            except Exception:  # noqa: BLE001
+                pass
+        self.emitted_calls.clear()
+
+    def _take_text(self, *, finish: bool = False) -> str:
+        text = "".join(self.text_parts[self.text_cursor :])
+        self.text_cursor = len(self.text_parts)
+        if finish:
+            self.text_parts = []
+            self.text_cursor = 0
+        return text
+
+    def close(self) -> None:
+        with self.lock:
+            self._drop_spills()
+            self._abandon_calls("conversation closed")
+            try:
+                self.server.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if self.session is not None:
+                try:
+                    self.session.close(timeout=3.0)
+                except AcpError:
+                    pass
+            try:
+                self.pool.release(self.pool_key)
+            except Exception:  # noqa: BLE001
+                pass
+            self.session = None
+
+
+def _finish_reason(stop_reason: str) -> str:
+    value = str(stop_reason or "").lower()
+    if value in {"max_tokens", "max_messages"}:
+        return "length"
+    return "stop"
+
+
+def _set_catalog(server: Any, catalog: Catalog) -> None:
+    setter = getattr(server, "set_catalog", None)
+    if callable(setter):
+        try:
+            setter(catalog)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    for attr in ("catalog", "_catalog", "tool_catalog"):
+        if hasattr(server, attr):
+            try:
+                setattr(server, attr, catalog)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class _ConversationRegistry:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._items: dict[str, Conversation] = {}
+        self._pool: ProcessPool | None = None
+
+    def get(
+        self,
+        *,
+        key: str,
+        cwd: str,
+        config: AgyConfig,
+        command: str,
+        args: list[str],
+    ) -> Conversation:
+        with self._lock:
+            if self._pool is None:
+                self._pool = ProcessPool(command, args, idle_ttl=config.idle_ttl)
+            existing = self._items.get(key)
+            if existing is not None:
+                return existing
+            conversation = Conversation(
+                key=key,
+                profile=PROFILE,
+                cwd=cwd,
+                config=config,
+                pool=self._pool,
+                store=SessionStore(),
+                telemetry=Telemetry(enabled=config.telemetry),
+                command=command,
+                args=args,
+            )
+            self._items[key] = conversation
+            return conversation
+
+    def get_by_key(self, key: str) -> Conversation | None:
+        with self._lock:
+            return self._items.get(key)
+
+    def evict(self, key: str) -> None:
+        """Drop a dead conversation but keep its durable native-session record."""
+        with self._lock:
+            conversation = self._items.pop(key, None)
+        if conversation is not None:
+            conversation.close()
+
+    def close(self) -> None:
+        with self._lock:
+            items = list(self._items.values())
+            self._items.clear()
+            pool = self._pool
+            self._pool = None
+        for item in items:
+            item.close()
+        if pool is not None:
+            pool.close_all()
+
+    def snapshot(self) -> list[Conversation]:
+        with self._lock:
+            return list(self._items.values())
+
+    def reap(self) -> int:
+        with self._lock:
+            pool = self._pool
+        return pool.reap_idle() if pool is not None else 0
+
+
+_REGISTRY = _ConversationRegistry()
+
+
+def _reaper() -> None:
+    while True:
+        time.sleep(60.0)
+        try:
+            _REGISTRY.reap()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+threading.Thread(target=_reaper, name="agy-bridge-reaper", daemon=True).start()
+
+
+def _close_registry() -> None:
+    try:
+        _REGISTRY.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+atexit.register(_close_registry)
+
+
+class _DualModeCompletionCreate:
+    """Keep sync calls immediate and return an awaitable surface on an event loop."""
+
+    def __init__(self, client: "AgyClient") -> None:
+        self._client = client
+
+    def __call__(self, **kwargs: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return self._client._create_chat_completion(**kwargs)
+        return _AsyncCompletion(
+            lambda: self._client._create_chat_completion(**kwargs),
+            stream=bool(kwargs.get("stream", False)),
+        )
+
+
+class _AsyncCompletion:
+    def __init__(self, call: Any, *, stream: bool) -> None:
+        self._call = call
+        self._stream = stream
+
+    async def _resolve(self) -> Any:
+        result = await asyncio.to_thread(self._call)
+        if self._stream and isinstance(result, list):
+            async def iterate():
+                for chunk in result:
+                    yield chunk
+
+            return iterate()
+        return result
+
+    def __await__(self):
+        return self._resolve().__await__()
+
+
+
+
+class AgyClient:
+    """The client Hermes constructs from ``ProviderProfile.create_client``."""
+
+    HERMES_SKIP_TRANSPORT_WRAP = True
+    HERMES_SKIP_ASYNC_WRAP = True
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        command: str = "agy",
+        args: list[str] | tuple[str, ...] = ("acp", "--stdio"),
+        default_headers: dict[str, str] | None = None,
+        acp_cwd: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        del default_headers, kwargs
+        self.api_key = api_key or "agy"
+        self.base_url = base_url or "acp://agy"
+        self.command = command or "agy"
+        self.args = list(args or ("acp", "--stdio"))
+        self.cwd = str(acp_cwd or _resolve_cwd())
+        self.config = load_config()
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=_DualModeCompletionCreate(self)))
+        self.is_closed = False
+        self._keys: set[str] = set()
+
+    def _conversation(self, messages: list[dict]) -> Conversation | None:
+        key = conversation_key(messages, self.cwd)
+        if not key:
+            key = "anon:" + hashlib.sha256(
+                (self.cwd + "\0" + _render_text((messages[-1] or {}).get("content"))).encode()
+            ).hexdigest()[:32]
+        self._keys.add(key)
+        return _REGISTRY.get(
+            key=key,
+            cwd=self.cwd,
+            config=self.config,
+            command=self.command,
+            args=self.args,
+        )
+
+    def _create_chat_completion(
+        self,
+        *,
+        model: str | None = None,
+        messages: list[dict] | None = None,
+        tools: list[dict] | None = None,
+        tool_choice: Any = None,
+        stream: bool = False,
+        timeout: float | None = None,
+        reasoning_effort: str | None = None,
+        **_: Any,
+    ) -> Any:
+        del tool_choice, _
+        request_messages = list(messages or [])
+        conversation = self._conversation(request_messages)
+        if conversation is None:
+            raise AcpError("agy bridge: could not derive a conversation identity")
+        effort = str(reasoning_effort or "")
+        try:
+            outcome = conversation.run(
+                messages=request_messages,
+                tools=list(tools or []),
+                model=str(model or PLACEHOLDER_MODEL),
+                effort=effort,
+                timeout=_effective_timeout(timeout, self.config.turn_timeout),
+            )
+        except (AcpClosed, AcpTimeout):
+            _REGISTRY.evict(conversation.key)
+            raise
+        usage = outcome.get("usage") or {}
+        text = str(outcome.get("text") or "")
+        calls = [
+            {
+                "id": str(call.get("id") or ""),
+                "name": str(call.get("name") or ""),
+                "arguments": call.get("arguments")
+                if isinstance(call.get("arguments"), str)
+                else json.dumps(call.get("arguments") or {}, ensure_ascii=False, separators=(",", ":")),
+            }
+            for call in (outcome.get("tool_calls") or [])
+        ]
+        reason = str(outcome.get("finish_reason") or "stop")
+        if stream:
+            chunks: list[Any] = []
+            if text:
+                chunks.append(text_delta(str(model or PLACEHOLDER_MODEL), text))
+            if calls:
+                chunks.extend(tool_call_chunks(str(model or PLACEHOLDER_MODEL), calls))
+            else:
+                chunks.append(finish_chunk(str(model or PLACEHOLDER_MODEL), reason))
+            chunks.append(usage_chunk(str(model or PLACEHOLDER_MODEL), usage))
+            return chunks
+        return completion_response(
+            str(model or PLACEHOLDER_MODEL),
+            text,
+            calls,
+            usage,
+            reason,
+        )
+
+    def close(self) -> None:
+        self.is_closed = True
+
+    def cancel(self) -> None:
+        for key in list(self._keys):
+            conversation = _REGISTRY.get_by_key(key)
+            if conversation is None:
+                continue
+            prompt = conversation.prompt
+            if prompt is not None and not prompt.done:
+                conversation._abandon_calls("turn cancelled")
+                prompt.cancel()

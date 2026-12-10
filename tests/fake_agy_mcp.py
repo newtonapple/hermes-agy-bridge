@@ -1,0 +1,145 @@
+"""Fake `agy acp` server that also acts as an MCP client.
+
+When a prompt contains ``CALL_TOOL`` it performs the same MCP handshake a
+real agy does against the loopback bridge, waits for the (parked) tool result,
+echoes it, and ends the turn. This exercises the whole provider without
+spending quota.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from fake_agy import MODELS, Server, result, send, update  # noqa: E402
+
+
+def _post(url: str, token: str, message: dict) -> dict:
+    body = json.dumps(message).encode()
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "x-bridge-token": token,
+            "mcp-protocol-version": "2025-11-25",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        raw = response.read()
+        return json.loads(raw) if raw else {}
+
+
+class McpServer(Server):
+    def __init__(self) -> None:
+        super().__init__()
+        self.mcp_url = ""
+        self.mcp_token = ""
+        self._mcp_id = 0
+
+    def _remember_servers(self, params: dict) -> None:
+        servers = params.get("mcpServers") or []
+        if servers and isinstance(servers[0], dict):
+            self.mcp_url = str(servers[0].get("url") or "")
+            for header in servers[0].get("headers") or []:
+                if isinstance(header, dict) and header.get("name") == "x-bridge-token":
+                    self.mcp_token = str(header.get("value") or "")
+
+    def handle(self, message: dict) -> None:
+        method = message.get("method")
+        params = message.get("params") or {}
+        if method == "session/new":
+            self._remember_servers(params)
+            result(
+                message.get("id"),
+                {
+                    "sessionId": self.session_id,
+                    "models": {"availableModels": MODELS, "currentModelId": self.model},
+                    "configOptions": self.config(),
+                    "modes": {"currentModeId": self.mode, "availableModes": []},
+                },
+            )
+            return
+        if method == "session/load":
+            self._remember_servers(params)
+            result(
+                message.get("id"),
+                {
+                    "sessionId": params.get("sessionId") or self.session_id,
+                    "configOptions": self.config(),
+                },
+            )
+            return
+        if method == "session/prompt":
+            threading.Thread(target=self.run_mcp_turn, args=(message.get("id"), params), daemon=True).start()
+            return
+        super().handle(message)
+
+    def _mcp(self, method: str, params: dict | None = None) -> dict:
+        self._mcp_id += 1
+        response = _post(
+            self.mcp_url,
+            self.mcp_token,
+            {"jsonrpc": "2.0", "id": self._mcp_id, "method": method, "params": params or {}},
+        )
+        if "error" in response:
+            raise RuntimeError(response["error"].get("message") or "mcp error")
+        return response.get("result") or {}
+
+    def _mcp_notify(self, method: str, params: dict | None = None) -> None:
+        _post(
+            self.mcp_url,
+            self.mcp_token,
+            {"jsonrpc": "2.0", "method": method, "params": params or {}},
+        )
+
+    def run_mcp_turn(self, request_id, params: dict) -> None:
+        text = "\n".join(
+            str(block.get("text") or "") for block in params.get("prompt") or [] if isinstance(block, dict)
+        )
+        if "CALL_TOOL" not in text:
+            super().run_turn(request_id, params)
+            return
+        try:
+            self._mcp("server/discover", {})
+            self._mcp("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}})
+            self._mcp_notify("notifications/initialized")
+            listed = self._mcp("tools/list")
+            names = [entry.get("name") for entry in listed.get("tools") or []]
+            tool = os.environ.get("FAKE_AGY_MCP_TOOL") or ("render_widget" if "render_widget" in names else names[0])
+            arguments = json.loads(os.environ.get("FAKE_AGY_MCP_ARGS_JSON") or '{"source":"root = Text(\\"x\\")"}')
+            answer = self._mcp("tools/call", {"name": tool, "arguments": arguments})
+            content = answer.get("content") or []
+            echoed = "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+            update(self.session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": echoed}})
+            result(
+                request_id,
+                {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 100, "outputTokens": len(echoed), "cachedReadTokens": 50},
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            update(self.session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"BRIDGE_ERROR: {exc}"}})
+            result(request_id, {"stopReason": "end_turn", "usage": {"inputTokens": 1, "outputTokens": 1}})
+
+
+if __name__ == "__main__":
+    server = McpServer()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict):
+            server.handle(message)
