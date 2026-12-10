@@ -1,0 +1,11 @@
+name: agy-provider
+kind: model-provider
+version: 1.0.0
+description: Google Antigravity (agy) model provider for Hermes, driven through the official `agy acp` runtime
+author: David Dai
+requires_hermes: ">=0.21.6"
+provides_tools: []
+provides_hooks: []
+provides_middleware: []
+requires_env: []
+python_dependencies: []
