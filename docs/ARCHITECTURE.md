@@ -1,0 +1,128 @@
+# Architecture
+
+## Components
+
+| Path | Role |
+| --- | --- |
+| `provider.py` | Registers the Hermes provider profile `agy`. Resolves the launch command and model catalog. |
+| `client.py` | The OpenAI-client facade Hermes calls. Owns the conversation state machine and turn loop. |
+| `acp/transport.py` | JSON-RPC 2.0 over the official `agy acp --stdio` child. Framing, requests, permissions and process teardown. |
+| `acp/session.py` | `session/new`, `session/load`, `session/prompt`, cancellation and config options. |
+| `acp/events.py` | Maps ACP `session/update` frames to text, native tool and usage events. |
+| `models.py` | Live model discovery, base model selection and thinking-level resolution. |
+| `bridge/catalog.py` | The progressive tool catalog exposed over MCP. |
+| `bridge/calls.py` | Parked MCP calls and their results. |
+| `bridge/server.py` | Loopback Streamable HTTP MCP server. |
+| `bridge/native_policy.py` | Permission decisions for `agy`'s native tools. |
+| `bridge/directives.py` | Preserves OpenUI and `MEDIA:` lines. |
+| `history/projection.py` | Canonical message projection and turn classification. |
+| `history/snapshots.py` | Bounded recovery snapshot. |
+| `runtime/session_store.py` | Maps a Hermes conversation to a native session id. |
+| `runtime/process_pool.py` | One warm `agy` child per conversation. |
+| `runtime/telemetry.py` | JSONL counters with no prompt text. |
+| `openai_shapes.py` | OpenAI completion and stream chunk objects. |
+
+## Turn lifecycle
+
+1. Hermes calls `client.chat.completions.create` with the message list and the
+   active tools.
+2. The client derives a conversation key from the gateway session, or from the
+   workspace and opening messages when no gateway session exists.
+3. `history.classify_turn` decides one action:
+   - `prompt_user`: send only the latest user text.
+   - `resolve_tool`: resolve the parked MCP call with the tool result.
+   - `recover`: start a fresh native session and seed it with a bounded
+     `<HISTORY>` snapshot.
+4. On a fresh native session the prompt starts with the Hermes system prompt
+   and the bridge instructions. A warm session gets only the new text.
+5. The client waits for one of two outcomes:
+   - a new parked bridge call, which becomes a real Hermes tool call and ends
+     the assistant message with `finish_reason="tool_calls"`;
+   - the ACP turn completes, which returns text, usage and a stop reason.
+6. A new user message while a prompt is in flight abandons the parked calls,
+   cancels the old turn and starts a new one on the same session.
+
+Native tool events never retire the session. They update telemetry and, when a
+turn ends without assistant text, may supply a short fallback message.
+
+## Model selection
+
+`agy` exposes two axes. `configOptions.model` holds the base ids and
+`configOptions.thought_level` holds the thinking levels. `models.availableModels`
+lists the combinations.
+
+The Hermes picker shows the base ids. Hermes' thinking level arrives as
+`reasoning_effort`. The client resolves `base + level` to the exact composite
+id and calls `session/set_model`. If a level is not offered, it uses the
+nearest offered sibling. A composite id supplied by an existing config is
+used exactly as written.
+
+The provider profile implements `build_api_kwargs_extras` so Hermes puts
+`reasoning_effort` on the request. `setup_reasoning_efforts` returns the levels
+for each family.
+
+## Context and usage
+
+`agy` reports the session window in `usage_update.size`. The plugin records it
+per model in `cache/agy-bridge/context.json` and returns it from
+`get_model_context_length`. It returns `None` before `agy` reports a value, so
+Hermes keeps its own fallback for the first turn. The plugin never invents a
+window.
+
+`usage_update.used` is the live context occupancy. The plugin maps it to
+`prompt_tokens` and `total_tokens`. The ACP prompt response carries billing
+totals across several model inferences, and those numbers are not suitable for
+Hermes' compaction logic.
+
+`agy` truncates a single ACP prompt at roughly 190 KB. The client writes a
+larger user message to `cache/agy-bridge/inbound/<hash>.txt` with mode `0600`
+and tells `agy` to read it with its native `read_file` tool. The file is
+removed when the turn settles.
+
+## Tool bridge
+
+The bridge exposes a small direct set plus three meta tools:
+
+- `hermes_tool_search` returns matching tool names and descriptions.
+- `hermes_tool_info` returns full schemas, up to 20 at a time.
+- `hermes_tool_call` runs any other Hermes tool by name.
+
+An MCP `tools/call` parks a call with a random id and blocks. The provider
+returns an OpenAI tool call for the real Hermes tool. Hermes executes it and
+sends the result on the next request. The client resolves the parked call with
+that result. The server never executes a Hermes tool itself.
+
+The MCP listener binds to `127.0.0.1` on a random port with a per-session
+token. `agy` reaches it through the `mcpServers` entry in `session/new` and
+`session/load`.
+
+## Native policy
+
+`bridge/native_policy.py` answers `session/request_permission` frames. Native
+read tools are allowed. Mutating tools depend on the mode. Bridge calls are
+allowed in every mode because Hermes decides what those tools may do.
+
+## Recovery
+
+The session store keeps only a native session id, the model, the thinking
+level and timestamps. It never stores prompt text. When `session/load` fails,
+the client deletes the record and starts a new session with a snapshot capped
+at `max_snapshot_bytes`, 64 KiB by default. The snapshot keeps the newest
+messages and drops or clips older ones.
+
+## Security and ToS
+
+The plugin starts only the installed `agy` binary. It does not read, copy or
+upload `agy` credentials, cookies or tokens. It does not call a Google
+endpoint. Authentication and quota remain inside `agy`.
+
+The loopback MCP server requires a bearer token and binds to `127.0.0.1`.
+Telemetry stores counters and ids, not prompts or tool arguments.
+
+## Tests
+
+The suite uses a fake ACP server and a fake MCP client. It spends no quota.
+
+```bash
+./scripts/test.sh
+```

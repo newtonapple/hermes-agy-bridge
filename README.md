@@ -1,0 +1,199 @@
+# hermes-agy-bridge
+
+A Hermes model-provider plugin for Google Antigravity. It registers the
+provider `agy` and drives the official `agy acp` runtime.
+
+The plugin runs one persistent `agy acp --stdio` child per Hermes
+conversation. Hermes keeps the chat transcript, `agy` keeps the native
+session, and turns send only the delta. Hermes tools reach `agy` through a
+loopback MCP server, so `agy` can call them as real tool calls. Native read
+tools and the native tool loop continue to work.
+
+## Requirements
+
+- Hermes 0.21.6 or newer.
+- The official `agy` CLI, signed in with your Google account.
+- Python 3.14, standard library only. No extra Python packages.
+
+## Install
+
+```bash
+git clone https://github.com/newtonapple/hermes-agy-bridge.git
+cd hermes-agy-bridge
+./scripts/install.sh
+hermes plugins enable agy-provider
+hermes gateway restart
+```
+
+The installer copies the plugin to
+`${HERMES_HOME:-~/.hermes}/plugins/model-providers/zz-agy/`. The directory name
+matters. `zz-agy` sorts after the older `antigravity-acp` plugin, which also
+claims the `agy` alias.
+
+If `antigravity-acp` is installed, disable it while this provider is active:
+
+```bash
+hermes plugins disable antigravity-acp-provider
+```
+
+Validate the install:
+
+```bash
+hermes plugins validate ~/.hermes/plugins/model-providers/zz-agy
+hermes plugins doctor ~/.hermes/plugins/model-providers/zz-agy
+```
+
+Expected: the doctor reports `provider(s): agy`.
+
+## Select the provider
+
+In the CLI:
+
+```bash
+hermes model
+```
+
+Pick `Antigravity (agy)` and a base model. Hermes' thinking level is a
+separate setting. The plugin maps it to `agy`'s matching sibling:
+`low`, `medium`, `high` or `xhigh`.
+
+Non-interactive:
+
+```bash
+hermes --provider agy -m gemini-3.8-flash-low -z "Reply with exactly: AGY_OK"
+```
+
+The model list comes from `agy`'s own `session/new` response. On `agy`
+1.5.27 it contains nine base models. A full composite id such as
+`gemini-3.8-flash-high` still works if an existing config uses one.
+
+## Update
+
+Reinstall with the same command. The installer replaces the plugin files and
+leaves each profile's `config.json` alone.
+
+```bash
+cd hermes-agy-bridge
+git pull
+./scripts/install.sh
+hermes gateway restart
+```
+
+## Several Hermes profiles
+
+```bash
+./scripts/install.sh --all-profiles
+```
+
+That installs into `~/.hermes` and every directory under
+`~/.hermes/profiles/`. For one profile:
+
+```bash
+./scripts/install.sh --profile work
+```
+
+Enable the provider and disable `antigravity-acp` in each profile:
+
+```bash
+for home in ~/.hermes ~/.hermes/profiles/*/; do
+  home="${home%/}"
+  HERMES_HOME="$home" hermes plugins enable agy-provider
+  HERMES_HOME="$home" hermes plugins disable antigravity-acp-provider
+done
+hermes gateway restart
+```
+
+The default gateway is a multiplexer. One restart reloads every profile.
+
+## Configuration
+
+Create `config.json` next to the plugin. Every field is optional.
+
+```json
+{
+  "native_policy": "routed",
+  "mode": "default",
+  "thought_level": "",
+  "idle_ttl": 1800,
+  "max_snapshot_bytes": 65536,
+  "telemetry": true,
+  "turn_timeout": 900,
+  "bridge_park_timeout": 150
+}
+```
+
+Environment overrides:
+
+| Variable | Field |
+| --- | --- |
+| `AGY_NATIVE_POLICY` | `native_policy` |
+| `AGY_MODE` | `mode` |
+| `AGY_THOUGHT_LEVEL` | `thought_level` |
+| `AGY_IDLE_TTL` | `idle_ttl` |
+| `AGY_MAX_SNAPSHOT_BYTES` | `max_snapshot_bytes` |
+| `AGY_TELEMETRY` | `telemetry` |
+| `AGY_TURN_TIMEOUT` | `turn_timeout` |
+| `AGY_BRIDGE_PARK_TIMEOUT` | `bridge_park_timeout` |
+| `AGY_DIRECT_TOOLS` | `direct_tools` |
+| `AGY_BIN` | path to the `agy` binary |
+
+Native tool policy:
+
+| Mode | Native read | Native edit | Native shell | Bridge tools |
+| --- | --- | --- | --- | --- |
+| `routed` | allow | deny | deny | allow |
+| `auto_edit` | allow | allow | deny | allow |
+| `yolo` | allow | allow | allow | allow |
+| `readonly` | allow | deny | deny | allow |
+
+`routed` is the default. `call_mcp_tool` is allowed in every mode because
+those calls run through Hermes' own tool loop.
+
+## How it works
+
+`agy` owns the transcript. Hermes sends only the new user message, or the
+result of a parked tool call. The child and native session stay warm. After a
+restart the plugin calls `session/load` with the saved session id. It never
+replays the Hermes transcript.
+
+Hermes tools are exposed over a loopback MCP server. The plugin advertises a
+small direct set plus `hermes_tool_search`, `hermes_tool_info` and
+`hermes_tool_call`. An MCP call parks and becomes a real Hermes tool call. The
+next Hermes request resolves the parked call with the tool result.
+
+Context length comes from `agy`'s `usage_update.size` and is cached per model.
+The plugin does not invent a window. A single ACP prompt is capped by `agy` at
+roughly 190 KB. Larger messages are written to a private file and read by
+`agy`'s own `read_file` tool.
+
+OpenUI lines such as `::preview{...}` and `::openui{...}`, and `MEDIA:` lines,
+pass through unchanged.
+
+## Limitations
+
+- There is no poll handoff for tool calls. A tool that runs longer than
+  `bridge_park_timeout`, 150 seconds by default, returns an error.
+- Images are not forwarded. The provider does not declare vision support.
+- A full 1M context has to be built over several turns or read from files.
+  `agy` rejects a single prompt larger than its cap.
+
+## Tests
+
+```bash
+./scripts/test.sh
+```
+
+The tests use a fake ACP server and a fake MCP client. They spend no quota.
+They cover the transport, model selection, tool bridge, directives, history,
+recovery and the provider facade.
+
+## Credits
+
+The architecture follows
+[estebanforge/pi-antigravity-bridge](https://github.com/estebanforge/pi-antigravity-bridge),
+an MIT-licensed Pi extension. See `docs/COMPARISON.md` for the differences and
+`THIRD_PARTY_NOTICES.md` for its license.
+
+## License
+
+MIT. See `LICENSE`.
