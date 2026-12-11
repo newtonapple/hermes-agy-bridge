@@ -438,6 +438,26 @@ class ClientRoundTripTest(unittest.TestCase):
         finally:
             os.environ.pop("FAKE_AGY_ECHO_JSON", None)
 
+    def test_fresh_occupancy_beats_raw_billing(self) -> None:
+        """A 1234 occupancy with a 20-token reply is prompt 1214, not raw 10."""
+        os.environ["FAKE_AGY_USAGE_USED"] = "1234"
+        os.environ["FAKE_AGY_TEXT"] = "x" * 20
+        try:
+            client = self._client()
+            response = client.chat.completions.create(
+                model="gemini-3.8-flash-high",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=False,
+            )
+        finally:
+            os.environ.pop("FAKE_AGY_USAGE_USED", None)
+            os.environ.pop("FAKE_AGY_TEXT", None)
+
+        usage = response.usage
+        self.assertEqual(usage.completion_tokens, 20)
+        self.assertEqual(usage.prompt_tokens, 1214)
+        self.assertEqual(usage.total_tokens, 1234)
+
     def test_stream_shapes(self) -> None:
         client = self._client()
         chunks = client.chat.completions.create(

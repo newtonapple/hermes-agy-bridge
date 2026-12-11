@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -111,6 +112,16 @@ class McpServer(Server):
         if "CALL_TOOL" not in text:
             super().run_turn(request_id, params)
             return
+        used = os.environ.get("FAKE_AGY_USAGE_USED", "").strip()
+        if used:
+            update(self.session_id, {"sessionUpdate": "usage_update", "used": int(used), "size": 1_048_576})
+            # The bridge parks the call below; give the client's reader thread a
+            # moment to apply the usage frame before the turn boundary returns.
+            time.sleep(0.05)
+        if os.environ.get("FAKE_AGY_USAGE_ZERO") == "1":
+            # A later zero reading must not erase the positive occupancy above.
+            update(self.session_id, {"sessionUpdate": "usage_update", "used": 0, "size": 1_048_576})
+            time.sleep(0.05)
         try:
             self._mcp("server/discover", {})
             self._mcp("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}})
@@ -123,13 +134,12 @@ class McpServer(Server):
             content = answer.get("content") or []
             echoed = "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
             update(self.session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": echoed}})
-            result(
-                request_id,
-                {
-                    "stopReason": "end_turn",
-                    "usage": {"inputTokens": 100, "outputTokens": len(echoed), "cachedReadTokens": 50},
-                },
+            usage = (
+                {"inputTokens": 0, "outputTokens": 0, "cachedReadTokens": 0}
+                if os.environ.get("FAKE_AGY_ZERO_RESULT_USAGE") == "1"
+                else {"inputTokens": 100, "outputTokens": len(echoed), "cachedReadTokens": 50}
             )
+            result(request_id, {"stopReason": "end_turn", "usage": usage})
         except Exception as exc:  # noqa: BLE001
             update(self.session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"BRIDGE_ERROR: {exc}"}})
             result(request_id, {"stopReason": "end_turn", "usage": {"inputTokens": 1, "outputTokens": 1}})

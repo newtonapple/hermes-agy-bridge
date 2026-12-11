@@ -15,6 +15,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
@@ -246,6 +247,36 @@ def conversation_key(messages: list[dict], cwd: str) -> str:
     return "sha256:" + hashlib.sha256(f"{cwd}\0{opening}".encode()).hexdigest()
 
 
+def _auxiliary_conversation_key() -> str:
+    """Ephemeral key for a Hermes auxiliary call, or "" outside one.
+
+    Hermes wraps compression, title generation and other side calls in
+    ``_relay_aux_call_scope``, which binds ``_RELAY_AUX_CALL_CONTEXT`` for the
+    call. An auxiliary client must not resolve to the main conversation, its
+    native session, lock or bridge, so it gets a key of its own. The import is
+    optional and the context is read defensively: a standalone client, or a
+    Hermes without the auxiliary module, stays on the normal path.
+    """
+    try:
+        from agent.auxiliary_client import _RELAY_AUX_CALL_CONTEXT
+
+        context = _RELAY_AUX_CALL_CONTEXT.get()
+    except Exception:  # noqa: BLE001 - auxiliary detection is best effort
+        return ""
+    if not isinstance(context, dict):
+        return ""
+    task = str(context.get("task") or "").strip()
+    request_id = str(context.get("request_id") or "").strip()
+    if not task and not request_id:
+        return ""
+    # Hermes reuses ``request_id`` across physical retries, so it cannot be
+    # the whole identity: every dispatch gets its own nonce.
+    nonce = uuid.uuid4().hex[:8]
+    if request_id:
+        return f"aux:{task or 'unknown'}:{request_id}:{nonce}"
+    return f"aux:{task or 'unknown'}:{nonce}"
+
+
 def _system_text(messages: list[dict], limit: int = 12000) -> str:
     parts: list[str] = []
     for message in messages:
@@ -259,6 +290,10 @@ def _system_text(messages: list[dict], limit: int = 12000) -> str:
         if sum(len(p) for p in parts) >= limit:
             break
     return "\n\n".join(parts)[:limit]
+
+
+#: ACP ``PromptResponse.usage`` fields that count as billing.
+_BILLING_FIELDS = ("inputTokens", "outputTokens", "totalTokens", "cachedReadTokens", "thoughtTokens")
 
 
 def _usage_payload(usage: dict[str, Any], context_used: int = 0) -> dict[str, int]:
@@ -285,6 +320,48 @@ def _usage_payload(usage: dict[str, Any], context_used: int = 0) -> dict[str, in
     }
 
 
+def _fallback_usage(occupancy: int) -> dict[str, Any]:
+    """Usage for a response with no ACP billing that still anchors the context.
+
+    The occupancy was already billed on the turn that produced it. Repeating
+    it as ``prompt_tokens`` would add it to Hermes' session totals again on
+    every tool boundary, so the billed fields stay zero and the retained
+    context rides ``initial_prompt_tokens``, which Hermes reads for compaction
+    and its usage anchor without charging it.
+    """
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "initial_prompt_tokens": int(occupancy or 0),
+        "prompt_tokens_details": {"cached_tokens": 0},
+        "thought_tokens": 0,
+    }
+
+
+def _turn_usage(
+    result_usage: dict[str, Any], context_used: int, last_context_used: int
+) -> dict[str, Any]:
+    """OpenAI-shaped usage for one completed ACP turn.
+
+    ``result.usage`` is per-turn billing. Only a fresh ``usage_update`` frame
+    makes its input comparable to the context length; on a tool continuation
+    there is no new frame, so the raw ACP billing stands and the retained
+    occupancy rides ``initial_prompt_tokens`` for Hermes' anchor. A result
+    with no billing at all is an anchor-only fallback, never billed again.
+    """
+    billed = bool(result_usage) and any(
+        int(result_usage.get(field) or 0) != 0 for field in _BILLING_FIELDS
+    )
+    if not billed:
+        return _fallback_usage(context_used or last_context_used)
+    if context_used > 0:
+        return _usage_payload(result_usage, context_used)
+    usage = _usage_payload(result_usage, 0)
+    usage["initial_prompt_tokens"] = int(last_context_used or 0)
+    return usage
+
+
 def _mcp_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
@@ -304,6 +381,7 @@ class Conversation:
         telemetry: Telemetry,
         command: str,
         args: list[str],
+        persist: bool = True,
     ) -> None:
         self.key = key
         self.profile = profile
@@ -319,7 +397,15 @@ class Conversation:
         self.catalog = Catalog([], direct_names=config.direct_tools, hidden=_INTERNAL_HIDDEN)
         self.server = BridgeServer(self.catalog, self.calls)
         self.server.start()
-        self.transport = pool.get(self.pool_key, cwd)
+        try:
+            self.transport = pool.get(self.pool_key, cwd)
+        except BaseException:
+            # The listener is already bound; a failed child launch must not leak it.
+            try:
+                self.server.close()
+            except Exception:  # noqa: BLE001 - keep the launch failure
+                pass
+            raise
         self.session: AcpSession | None = None
         self.prompt: Turn | None = None
         self.prompt_started_at = 0.0
@@ -328,7 +414,13 @@ class Conversation:
         self.emitted_calls: set[str] = set()
         self.pending_directives: list[str] = []
         self.last_native = None
+        #: Live occupancy seen in this turn, and the last positive one agy
+        #: reported. The latter survives turn boundaries and zero frames: a
+        #: tool-call segment may end before any ``usage_update`` arrives, and
+        #: a zero reading would make Hermes drop its usage anchor and fall
+        #: back to the full transcript.
         self.context_used = 0
+        self.last_context_used = 0
         self.spill_files: list[Any] = []
         self.turn_count = 0
         self.current_model = ""
@@ -338,6 +430,8 @@ class Conversation:
         self.current_base = ""
         self.selection_generation = 0
         self.record_key = hashlib.sha256(f"{profile}\0{key}".encode()).hexdigest()
+        #: Auxiliary conversations are one-shot and must leave no durable record.
+        self.persist = persist
         self.session_fresh = False
         self.policy = NativePolicy(config.policy)
         # Captured on the Hermes turn thread; the ACP request handler runs on
@@ -370,9 +464,12 @@ class Conversation:
             from .models import record_context_size
 
             record_context_size(event.usage.get("size"), self.current_model)
-            self.context_used = int(event.usage.get("used") or 0)
+            used = int(event.usage.get("used") or 0)
+            self.context_used = used
+            if used > 0:
+                self.last_context_used = used
             self.telemetry.emit(
-                "usage", used=int(event.usage.get("used") or 0), size=int(event.usage.get("size") or 0)
+                "usage", used=used, size=int(event.usage.get("size") or 0)
             )
 
     def _on_request(self, message: dict[str, Any]) -> Any:
@@ -414,7 +511,11 @@ class Conversation:
             self._initialized = False
         self._bind_transport()
         self._ensure_initialized()
-        record = self.store.load(self.profile, self.record_key) if self.record_key else None
+        record = (
+            self.store.load(self.profile, self.record_key)
+            if self.persist and self.record_key
+            else None
+        )
         session: AcpSession | None = None
         if record is not None and record.native_session_id:
             try:
@@ -430,11 +531,16 @@ class Conversation:
                 self.telemetry.emit("session_resumed")
             except AcpError as exc:
                 self.telemetry.emit("session_resume_failed", code=getattr(exc, "code", 0))
-                self.store.delete(self.profile, self.record_key)
+                if self.persist:
+                    self.store.delete(self.profile, self.record_key)
                 self.needs_snapshot = True
                 session = None
         if session is None:
             session = AcpSession.new(self.transport, cwd=self.cwd, mcp_servers=self._mcp_servers())
+            # A fresh native session has reported no occupancy yet; an anchor
+            # from the session that failed to load must not follow it here.
+            self.context_used = 0
+            self.last_context_used = 0
             self.session_fresh = True
             self.current_model = ""
             self.current_level = ""
@@ -652,7 +758,7 @@ class Conversation:
                 else -1
             )
             self.telemetry.emit("model_selected", model=resolved)
-            if self.record_key:
+            if self.persist and self.record_key:
                 self.store.save(
                     self.profile,
                     self.record_key,
@@ -740,7 +846,7 @@ class Conversation:
         self.current_model = ""
         self.current_level = ""
         self.current_base = ""
-        if self.record_key:
+        if self.persist and self.record_key:
             self.store.delete(self.profile, self.record_key)
         return self.ensure_session()
 
@@ -826,7 +932,7 @@ class Conversation:
                         "text": UNUSABLE_IMAGE_REPLY,
                         "tool_calls": [],
                         "finish_reason": "stop",
-                        "usage": _usage_payload({}, self.context_used),
+                        "usage": _fallback_usage(self._native_occupancy()),
                     }
                 if self.prompt is not None and not self.prompt.done:
                     self._abandon_calls("superseded by a new user turn")
@@ -865,6 +971,10 @@ class Conversation:
 
             return self._await_turn(turn, timeout)
 
+    def _native_occupancy(self) -> int:
+        """agy's last known native context, for a turn that has not reported one."""
+        return self.context_used or self.last_context_used
+
     def _await_turn(self, turn: Turn, timeout: float) -> dict[str, Any]:
         deadline = time.monotonic() + max(1.0, timeout)
         while True:
@@ -877,7 +987,7 @@ class Conversation:
                 self.prompt = None
                 self.session_fresh = False
                 self._drop_spills()
-                if self.session is not None and self.record_key:
+                if self.persist and self.session is not None and self.record_key:
                     self.store.save(
                         self.profile,
                         self.record_key,
@@ -892,7 +1002,7 @@ class Conversation:
                             last_turn_at=time.time(),
                         ),
                     )
-                usage = _usage_payload(result.usage, self.context_used)
+                usage = _turn_usage(result.usage, self.context_used, self.last_context_used)
                 self.telemetry.emit("turn_end", stop=result.stop_reason, output=usage["completion_tokens"])
                 guarded = final_text_guard(text, pending_directives) if pending_directives else text
                 self.pending_directives = []
@@ -914,7 +1024,7 @@ class Conversation:
                         {"id": call.call_id, "name": call.tool_name, "arguments": call.arguments}
                     ],
                     "finish_reason": "tool_calls",
-                    "usage": _usage_payload({}, self.context_used),
+                    "usage": _fallback_usage(self._native_occupancy()),
                 }
             if time.monotonic() > deadline:
                 if self.session is not None:
@@ -996,19 +1106,23 @@ class Conversation:
             self._drop_spills()
             self._abandon_calls("conversation closed")
             try:
-                self.server.close()
-            except Exception:  # noqa: BLE001
-                pass
-            if self.session is not None:
                 try:
-                    self.session.close(timeout=3.0)
-                except AcpError:
+                    self.server.close()
+                except Exception:  # noqa: BLE001
                     pass
-            try:
-                self.pool.release(self.pool_key)
-            except Exception:  # noqa: BLE001
-                pass
-            self.session = None
+                if self.session is not None:
+                    try:
+                        self.session.close(timeout=3.0)
+                    except AcpError:
+                        pass
+            finally:
+                # An interrupt during bridge or native close must not strand
+                # the child process.
+                try:
+                    self.pool.release(self.pool_key)
+                except Exception:  # noqa: BLE001
+                    pass
+                self.session = None
 
 
 def _finish_reason(stop_reason: str) -> str:
@@ -1049,6 +1163,7 @@ class _ConversationRegistry:
         config: AgyConfig,
         command: str,
         args: list[str],
+        persist: bool = True,
     ) -> Conversation:
         with self._lock:
             if self._pool is None:
@@ -1066,6 +1181,7 @@ class _ConversationRegistry:
                 telemetry=Telemetry(enabled=config.telemetry),
                 command=command,
                 args=args,
+                persist=persist,
             )
             self._items[key] = conversation
             return conversation
@@ -1193,8 +1309,8 @@ class AgyClient:
         self.is_closed = False
         self._keys: set[str] = set()
 
-    def _conversation(self, messages: list[dict]) -> Conversation | None:
-        key = conversation_key(messages, self.cwd)
+    def _conversation(self, messages: list[dict], *, aux_key: str = "") -> Conversation | None:
+        key = aux_key or conversation_key(messages, self.cwd)
         if not key:
             key = "anon:" + hashlib.sha256(
                 (self.cwd + "\0" + _key_material(messages[-1] if messages else {})).encode()
@@ -1206,6 +1322,7 @@ class AgyClient:
             config=self.config,
             command=self.command,
             args=self.args,
+            persist=not aux_key,
         )
 
     def _create_chat_completion(
@@ -1221,52 +1338,73 @@ class AgyClient:
         **_: Any,
     ) -> Any:
         del tool_choice, _
+        # Normalize everything before allocation so the auxiliary cleanup guard
+        # covers acquisition and dispatch alike.
         request_messages = list(messages or [])
-        conversation = self._conversation(request_messages)
-        if conversation is None:
-            raise AcpError("agy bridge: could not derive a conversation identity")
+        request_tools = list(tools or [])
+        request_model = str(model or PLACEHOLDER_MODEL)
         effort = str(reasoning_effort or "")
+        request_timeout = _effective_timeout(timeout, self.config.turn_timeout)
+        # Hermes caches auxiliary clients, so the auxiliary scope must be read
+        # at dispatch, not when the client was constructed.
+        aux_key = _auxiliary_conversation_key()
         try:
-            outcome = conversation.run(
-                messages=request_messages,
-                tools=list(tools or []),
-                model=str(model or PLACEHOLDER_MODEL),
-                effort=effort,
-                timeout=_effective_timeout(timeout, self.config.turn_timeout),
+            conversation = self._conversation(request_messages, aux_key=aux_key)
+            if conversation is None:
+                raise AcpError("agy bridge: could not derive a conversation identity")
+            try:
+                outcome = conversation.run(
+                    messages=request_messages,
+                    tools=request_tools,
+                    model=request_model,
+                    effort=effort,
+                    timeout=request_timeout,
+                )
+            except (AcpClosed, AcpTimeout):
+                _REGISTRY.evict(conversation.key)
+                raise
+            usage = outcome.get("usage") or {}
+            text = str(outcome.get("text") or "")
+            calls = [
+                {
+                    "id": str(call.get("id") or ""),
+                    "name": str(call.get("name") or ""),
+                    "arguments": call.get("arguments")
+                    if isinstance(call.get("arguments"), str)
+                    else json.dumps(call.get("arguments") or {}, ensure_ascii=False, separators=(",", ":")),
+                }
+                for call in (outcome.get("tool_calls") or [])
+            ]
+            reason = str(outcome.get("finish_reason") or "stop")
+            if stream:
+                chunks: list[Any] = []
+                if text:
+                    chunks.append(text_delta(request_model, text))
+                if calls:
+                    chunks.extend(tool_call_chunks(request_model, calls))
+                else:
+                    chunks.append(finish_chunk(request_model, reason))
+                chunks.append(usage_chunk(request_model, usage))
+                return chunks
+            return completion_response(
+                request_model,
+                text,
+                calls,
+                usage,
+                reason,
             )
-        except (AcpClosed, AcpTimeout):
-            _REGISTRY.evict(conversation.key)
-            raise
-        usage = outcome.get("usage") or {}
-        text = str(outcome.get("text") or "")
-        calls = [
-            {
-                "id": str(call.get("id") or ""),
-                "name": str(call.get("name") or ""),
-                "arguments": call.get("arguments")
-                if isinstance(call.get("arguments"), str)
-                else json.dumps(call.get("arguments") or {}, ensure_ascii=False, separators=(",", ":")),
-            }
-            for call in (outcome.get("tool_calls") or [])
-        ]
-        reason = str(outcome.get("finish_reason") or "stop")
-        if stream:
-            chunks: list[Any] = []
-            if text:
-                chunks.append(text_delta(str(model or PLACEHOLDER_MODEL), text))
-            if calls:
-                chunks.extend(tool_call_chunks(str(model or PLACEHOLDER_MODEL), calls))
-            else:
-                chunks.append(finish_chunk(str(model or PLACEHOLDER_MODEL), reason))
-            chunks.append(usage_chunk(str(model or PLACEHOLDER_MODEL), usage))
-            return chunks
-        return completion_response(
-            str(model or PLACEHOLDER_MODEL),
-            text,
-            calls,
-            usage,
-            reason,
-        )
+        finally:
+            if aux_key:
+                # One-shot: release the bridge, native session and child now
+                # instead of leaving one of each per auxiliary call behind.
+                # Acquisition may have failed before the registry had an
+                # entry, so eviction is safe and still drops the key. The
+                # discard is a finally: a failed eviction must not leave the
+                # key in the client's cancellation set.
+                try:
+                    _REGISTRY.evict(aux_key)
+                finally:
+                    self._keys.discard(aux_key)
 
     def close(self) -> None:
         self.is_closed = True

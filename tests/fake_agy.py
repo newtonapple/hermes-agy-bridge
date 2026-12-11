@@ -243,14 +243,20 @@ class Server:
                 return
             update(self.session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text[index : index + size]}})
             time.sleep(float(os.environ.get("FAKE_AGY_DELAY", "0")))
-        update(self.session_id, {"sessionUpdate": "usage_update", "used": 10 + len(text), "size": 1_048_576})
-        result(
-            request_id,
-            {
-                "stopReason": "end_turn",
-                "usage": {"inputTokens": 10, "outputTokens": len(text), "cachedReadTokens": 0},
-            },
-        )
+        if os.environ.get("FAKE_AGY_NO_USAGE_UPDATE") != "1":
+            used = os.environ.get("FAKE_AGY_USAGE_USED", "").strip()
+            update(
+                self.session_id,
+                {
+                    "sessionUpdate": "usage_update",
+                    "used": int(used) if used else 10 + len(text),
+                    "size": 1_048_576,
+                },
+            )
+        payload = {"stopReason": "end_turn"}
+        if os.environ.get("FAKE_AGY_NO_RESULT_USAGE") != "1":
+            payload["usage"] = {"inputTokens": 10, "outputTokens": len(text), "cachedReadTokens": 0}
+        result(request_id, payload)
 
 
 def main() -> None:
