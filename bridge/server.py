@@ -8,8 +8,11 @@ Wire contract measured against ``agy 1.5.27``: the client POSTs
 Three rules shape the whole module:
 
 * the server never runs a Hermes tool. Handshake and meta reads are answered
-  in-process; every real tool is parked and the handler thread blocks until the
-  provider resolves it (see :mod:`bridge.calls`);
+  in-process; every real tool is parked and the handler thread waits for the
+  provider to resolve it (see :mod:`bridge.calls`), or answers a STILL RUNNING
+  poll handle when the early window elapses;
+* the server owns ``bridge_poll_result``: it delivers a settled parked result
+  and never parks or routes that tool to Hermes;
 * the server never 500s. Bad tokens, oversized bodies, malformed JSON and
   unknown methods get 401/413/JSON-RPC errors, and a bad tool request gets an
   ``isError: true`` text result so the model can recover;
@@ -30,8 +33,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from .calls import BridgeCallStore, text_result
-from .catalog import META_CALL, META_INFO, META_SEARCH, Catalog
+from .calls import BridgeCallStore, ParkedCall, PollResult, text_result
+from .catalog import META_CALL, META_INFO, META_SEARCH, POLL_TOOL, Catalog
 
 #: The MCP server name agy passes to ``call_mcp_tool`` as ``ServerName``.
 SERVER_NAME = "hermes"
@@ -189,10 +192,13 @@ class BridgeServer:
         with self._park_lock:
             self._closed = True
             call_ids = list(self._parked_ids)
+            self._parked_ids.clear()
         for call_id in call_ids:
             # Wakes every blocked handler with an error text, so no thread is
-            # left holding a request for the rest of its park timeout.
+            # left holding a request for the rest of its poll window.
             self.calls.abandon(call_id, "bridge closed")
+            # A settled result nobody polled has no waiter to wake: drop it too.
+            self.calls.discard(call_id)
         with self._state_lock:
             http, thread = self._http, self._thread
             self._http, self._thread, self._url = None, None, ""
@@ -275,6 +281,9 @@ class BridgeServer:
             except ValueError as exc:
                 return text_result(str(exc), is_error=True)
             return self._park_and_wait(meta.target, meta.arguments)
+        if name == POLL_TOOL:
+            # Bridge-owned: answered here, never parked for Hermes.
+            return self._poll_call(args)
         if catalog.resolve(name) is None:
             return text_result(
                 f"unknown Hermes tool {name}; find tools with hermes_tool_search",
@@ -295,7 +304,12 @@ class BridgeServer:
         return text_result(json.dumps(rows, ensure_ascii=False))
 
     def _park_and_wait(self, tool_name: str, arguments: dict) -> dict:
-        """Hand the real tool to Hermes and block this thread for its result."""
+        """Hand the real tool to Hermes and wait for an early answer.
+
+        The wait is the short escalation window, not the whole call budget: a
+        still-running call is answered with a poll handle and stays parked for
+        ``bridge_poll_result``. Only a settlement (or shutdown) removes it here.
+        """
         with self._park_lock:
             if self._closed:
                 # Shutting down: nothing new may be handed to a provider that
@@ -303,20 +317,66 @@ class BridgeServer:
                 return text_result(f"BRIDGE CLOSED: {tool_name} was not sent to Hermes", is_error=True)
             parked = self.calls.park(tool_name, arguments)
             self._parked_ids.add(parked.call_id)
-        try:
-            result = self.calls.wait(parked.call_id, self.calls.default_timeout)
-        finally:
-            with self._park_lock:
-                self._parked_ids.discard(parked.call_id)
-        if result is None:
+        answer = self.calls.poll(parked.call_id, self.calls.early_ack_timeout)
+        if answer.running:
+            # Keep the id parked: the model polls it, Hermes settles it, or
+            # close abandons it. The HTTP handler is free to return now.
+            return text_result(self._still_running(answer.call))
+        with self._park_lock:
+            self._parked_ids.discard(parked.call_id)
+        if answer.call is None:
             return text_result(
-                f"TIMEOUT: Hermes did not answer {tool_name} ({parked.call_id}) "
-                f"within {self.calls.default_timeout:g}s",
+                f"BRIDGE CLOSED: {tool_name} was abandoned before its result arrived",
                 is_error=True,
             )
-        if isinstance(result, dict) and isinstance(result.get("content"), list):
-            return {"content": result["content"], "isError": bool(result.get("isError", False))}
-        return text_result(str(result), is_error=True)
+        return answer.result
+
+    def _poll_call(self, arguments: dict) -> dict:
+        """Answer ``bridge_poll_result``: real result, STILL RUNNING, or an error."""
+        raw = arguments.get("callId")
+        call_id = raw.strip() if isinstance(raw, str) else ""
+        if not call_id:
+            return text_result("bridge_poll_result needs a non-empty callId string", is_error=True)
+        with self._park_lock:
+            if self._closed:
+                # close() already abandoned every parked call; polling now could
+                # only wait on an id it is about to drop.
+                return text_result(
+                    f"BRIDGE CLOSED: {call_id} was abandoned before its result arrived",
+                    is_error=True,
+                )
+        answer: PollResult = self.calls.poll(call_id, self.calls.poll_timeout)
+        if answer.call is None:
+            with self._park_lock:
+                self._parked_ids.discard(call_id)
+                closed = self._closed
+            if closed:
+                # close() discarded the entry under a waiter that was already
+                # blocked, so a missing call here is shutdown, not a wrong id.
+                return text_result(
+                    f"BRIDGE CLOSED: {call_id} was abandoned before its result arrived",
+                    is_error=True,
+                )
+            return text_result(
+                f'no bridge call "{call_id}": it either finished and was already delivered, '
+                "or the callId is wrong",
+                is_error=True,
+            )
+        if answer.running:
+            # A poll timeout never removes the call; the next poll can take it.
+            return text_result(self._still_running(answer.call))
+        with self._park_lock:
+            self._parked_ids.discard(call_id)
+        return answer.result
+
+    def _still_running(self, call: ParkedCall) -> str:
+        """The non-error poll handle returned for a call that has not settled."""
+        return (
+            f"STILL RUNNING: {call.tool_name} ({call.call_id}) has not finished. "
+            f'Call bridge_poll_result with callId "{call.call_id}" now: it waits up to '
+            f"{self.calls.poll_timeout:g}s and returns the moment the call settles. "
+            "Keep polling until the result arrives; ending the turn now strands it."
+        )
 
     # ── handler bookkeeping ────────────────────────────────────
 

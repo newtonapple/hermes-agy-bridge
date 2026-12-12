@@ -25,7 +25,7 @@ from .bridge.directives import final_text_guard, find_directives, preserve_direc
 from .bridge.native_policy import NativePolicy
 from .bridge.server import BridgeServer
 from .bridge.calls import BridgeCallStore
-from .bridge.catalog import Catalog
+from .bridge.catalog import POLL_TOOL, Catalog
 from .config import AgyConfig, cache_dir, load_config
 from .history.projection import (
     classify_turn,
@@ -64,6 +64,7 @@ MAX_PROMPT_BYTES = 180_000
 MCP_SERVER_NAME = "hermes"
 _META_TOOLS = ("hermes_tool_search", "hermes_tool_info", "hermes_tool_call")
 _INTERNAL_HIDDEN = frozenset(_META_TOOLS) | {
+    POLL_TOOL,
     "agy_doctor",
     # Hermes' own tool-discovery meta-tools. Exposing them to agy causes
     # circular bridge round trips; agy uses hermes_tool_search/info instead.
@@ -79,6 +80,10 @@ You are the active model behind Hermes. Hermes tools are exposed through the MCP
 - Any other Hermes tool: `hermes_tool_search` to find it, `hermes_tool_info` for its schema, then
   `hermes_tool_call` with {{"name": ..., "arguments_json": "{{...}}"}}. Do not call Hermes'
   internal `tool_search`/`tool_describe`/`tool_call` tools.
+- If any tool answers `STILL RUNNING`, immediately call `call_mcp_tool` with ServerName "hermes",
+  ToolName "bridge_poll_result", and arguments {{"callId": "<the callId>"}}. Keep polling after each
+  STILL RUNNING answer until the real result arrives. Do not end the turn while a call is still
+  running: the bridge has no way to deliver a result after the turn ends.
 Use Hermes tools for anything that must appear to the user (widgets, files, delegation, web).
 Read-only native tools are fine. Mutating native tools may be denied; use the equivalent Hermes
 tool instead and do not retry a denied native action.
@@ -423,7 +428,11 @@ class Conversation:
         self.command = command
         self.args = args
         self.lock = threading.RLock()
-        self.calls = BridgeCallStore(config.bridge_park_timeout)
+        self.calls = BridgeCallStore(
+            config.bridge_park_timeout,
+            escalate_after=config.bridge_escalate_after,
+            poll_timeout=config.bridge_poll_timeout,
+        )
         self.catalog = Catalog([], direct_names=config.direct_tools, hidden=_INTERNAL_HIDDEN)
         self.server = BridgeServer(self.catalog, self.calls)
         self.server.start()

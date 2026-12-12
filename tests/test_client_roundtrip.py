@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 from . import ROOT
@@ -77,7 +78,17 @@ class ClientRoundTripTest(unittest.TestCase):
 
         _REGISTRY.close()
         self.tmp.cleanup()
-        for name in ("HERMES_HOME", "AGY_IDLE_TTL", "AGY_TELEMETRY", "FAKE_AGY_MCP_TOOL", "FAKE_AGY_MCP_ARGS_JSON"):
+        for name in (
+            "HERMES_HOME",
+            "AGY_IDLE_TTL",
+            "AGY_TELEMETRY",
+            "FAKE_AGY_MCP_TOOL",
+            "FAKE_AGY_MCP_ARGS_JSON",
+            "AGY_BRIDGE_ESCALATE_AFTER",
+            "AGY_BRIDGE_POLL_TIMEOUT",
+            "FAKE_AGY_MCP_POLL",
+            "FAKE_AGY_POLL_MARKER",
+        ):
             os.environ.pop(name, None)
 
     def _client(self):
@@ -94,6 +105,71 @@ class ClientRoundTripTest(unittest.TestCase):
         from agy_bridge_plugin.client import _REGISTRY
 
         _REGISTRY.close()
+
+    def test_bridge_prompt_requires_polling_a_still_running_call(self) -> None:
+        from agy_bridge_plugin.client import _BRIDGE_INSTRUCTIONS
+
+        text = _BRIDGE_INSTRUCTIONS.format(direct="render_widget")
+        self.assertIn("STILL RUNNING", text)
+        self.assertIn("bridge_poll_result", text)
+        self.assertIn("Do not end the turn", text)
+
+    def test_a_slow_tool_gets_a_poll_handshake_and_keeps_one_turn(self) -> None:
+        """A >escalate-window tool is polled, not timed out and retried.
+
+        The fake agy calls tools/call, receives STILL RUNNING after the short
+        early-ack window, then calls bridge_poll_result exactly as the provider
+        prompt tells the model to. The Hermes tool result arrives while that
+        poll is blocked; the poll delivers it and the original agy turn ends
+        with the result instead of a late AcpClosed turn.
+        """
+        marker = Path(self.tmp.name) / "poll.marker"
+        os.environ["AGY_BRIDGE_ESCALATE_AFTER"] = "0.2"
+        os.environ["AGY_BRIDGE_POLL_TIMEOUT"] = "10"
+        os.environ["FAKE_AGY_MCP_POLL"] = "1"
+        os.environ["FAKE_AGY_POLL_MARKER"] = str(marker)
+        client = self._client()
+        tools = [_tool("render_widget")]
+        messages = [{"role": "user", "content": "CALL_TOOL now"}]
+
+        first = client.chat.completions.create(
+            model="gemini-3.8-flash-low", messages=messages, tools=tools, stream=False
+        )
+        self.assertEqual(first.choices[0].finish_reason, "tool_calls")
+        call = first.choices[0].message.tool_calls[0]
+        self.assertEqual(call.function.name, "render_widget")
+
+        deadline = time.monotonic() + 10.0
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(marker.exists(), "the fake never received STILL RUNNING and polled")
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.function.name, "arguments": call.function.arguments},
+                    }
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call.id,
+                "name": "render_widget",
+                "content": "the long tool result",
+            }
+        )
+        second = client.chat.completions.create(
+            model="gemini-3.8-flash-low", messages=messages, tools=tools, stream=False
+        )
+        self.assertEqual(second.choices[0].finish_reason, "stop")
+        self.assertIn("the long tool result", second.choices[0].message.content)
 
     def test_tool_roundtrip_and_directive(self) -> None:
         client = self._client()

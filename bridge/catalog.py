@@ -24,6 +24,10 @@ META_INFO = "hermes_tool_info"
 META_CALL = "hermes_tool_call"
 META_TOOL_NAMES: tuple[str, ...] = (META_SEARCH, META_INFO, META_CALL)
 
+#: The bridge-owned poll tool. It is advertised by the MCP server itself and the
+#: server answers it; it is never parked as a Hermes tool.
+POLL_TOOL = "bridge_poll_result"
+
 #: ``hermes_tool_search`` row cap; the request limit is clamped into this.
 SEARCH_LIMIT_DEFAULT = 20
 SEARCH_LIMIT_MIN = 1
@@ -171,6 +175,23 @@ _META_TOOLS: dict[str, tuple[str, dict]] = {
     ),
 }
 
+_POLL_TOOL: tuple[str, dict] = (
+    "Fetch the result of a Hermes tool call that answered STILL RUNNING. Call "
+    "this immediately after every STILL RUNNING answer and keep polling until "
+    "the real result arrives; a still-running call stays parked and pollable.",
+    {
+        "type": "object",
+        "properties": {
+            "callId": {
+                "type": "string",
+                "description": "The call id from the STILL RUNNING answer.",
+            },
+        },
+        "required": ["callId"],
+        "additionalProperties": False,
+    },
+)
+
 
 def _arguments(value: Any) -> dict:
     """``arguments_json`` (object, or JSON object text) → dict.
@@ -209,6 +230,7 @@ class Catalog:
     ) -> None:
         blocked = {str(name).strip() for name in hidden if str(name).strip()}
         blocked.update(META_TOOL_NAMES)
+        blocked.add(POLL_TOOL)
         specs: dict[str, ToolSpec] = {}
         for entry in tools or ():
             spec = _spec(entry)
@@ -242,11 +264,13 @@ class Catalog:
         return self._specs.get(name.strip())
 
     def mcp_tools(self) -> list[dict]:
-        """The ``tools/list`` payload: the direct set plus the three meta tools."""
+        """The ``tools/list`` payload: the direct set, the meta tools and the poll tool."""
         rows = [self._specs[name].mcp_entry() for name in self.direct_names]
         for name in self.meta_names:
             description, schema = _META_TOOLS[name]
             rows.append({"name": name, "description": description, "inputSchema": _copy(schema)})
+        description, schema = _POLL_TOOL
+        rows.append({"name": POLL_TOOL, "description": description, "inputSchema": _copy(schema)})
         return rows
 
     def search(self, query: str, limit: int = SEARCH_LIMIT_DEFAULT) -> list[dict]:
@@ -297,6 +321,10 @@ class Catalog:
                 raise ValueError("hermes_tool_call needs a tool name")
             if target in META_TOOL_NAMES or target.startswith("hermes_tool_"):
                 raise ValueError(f"{target} is a bridge meta tool, not a Hermes tool")
+            if target == POLL_TOOL:
+                raise ValueError(
+                    f"{target} is a bridge tool; call it directly via call_mcp_tool, not {META_CALL}"
+                )
             if self.resolve(target) is None:
                 raise ValueError(
                     f"unknown Hermes tool {target}; find it with hermes_tool_search"
@@ -326,6 +354,7 @@ __all__ = [
     "META_INFO",
     "META_SEARCH",
     "META_TOOL_NAMES",
+    "POLL_TOOL",
     "INFO_MAX_ROWS",
     "SEARCH_LIMIT_DEFAULT",
     "SEARCH_LIMIT_MAX",

@@ -118,7 +118,9 @@ Create `config.json` next to the plugin. Every field is optional.
   "max_snapshot_bytes": 65536,
   "telemetry": true,
   "turn_timeout": 900,
-  "bridge_park_timeout": 150
+  "bridge_park_timeout": 150,
+  "bridge_escalate_after": 120,
+  "bridge_poll_timeout": 110
 }
 ```
 
@@ -134,6 +136,8 @@ Environment overrides:
 | `AGY_TELEMETRY` | `telemetry` |
 | `AGY_TURN_TIMEOUT` | `turn_timeout` |
 | `AGY_BRIDGE_PARK_TIMEOUT` | `bridge_park_timeout` |
+| `AGY_BRIDGE_ESCALATE_AFTER` | `bridge_escalate_after` |
+| `AGY_BRIDGE_POLL_TIMEOUT` | `bridge_poll_timeout` |
 | `AGY_DIRECT_TOOLS` | `direct_tools` |
 | `AGY_BIN` | path to the `agy` binary |
 
@@ -177,9 +181,20 @@ restart the plugin calls `session/load` with the saved session id. It never
 replays the Hermes transcript.
 
 Hermes tools are exposed over a loopback MCP server. The plugin advertises a
-small direct set plus `hermes_tool_search`, `hermes_tool_info` and
-`hermes_tool_call`. An MCP call parks and becomes a real Hermes tool call. The
-next Hermes request resolves the parked call with the tool result.
+small direct set plus `hermes_tool_search`, `hermes_tool_info`,
+`hermes_tool_call`, and the bridge-owned `bridge_poll_result`. An MCP call
+parks and becomes a real Hermes tool call. The next Hermes request resolves the
+parked call with the tool result.
+
+A tool that is still running after `bridge_escalate_after` seconds (120 by
+default) answers `STILL RUNNING` with a call id instead of failing. Most tool
+calls finish inside that window, so they keep the direct path with no extra
+model turn and poll; a 20-second window would add both to the 50-110 second
+terminal calls the live session runs. The call stays parked; the model polls
+`bridge_poll_result` until the Hermes tool result settles it.
+`bridge_park_timeout` remains a cap on the initial synchronous wait for config
+compatibility. A settled result is kept until its poll takes it, so a slow tool
+does not lose its result to a timed-out request.
 
 Context length comes from `agy`'s `usage_update.size` and is cached per model.
 The plugin does not invent a window. A single ACP prompt is capped by `agy` at
@@ -191,8 +206,10 @@ pass through unchanged.
 
 ## Limitations
 
-- There is no poll handoff for tool calls. A tool that runs longer than
-  `bridge_park_timeout`, 150 seconds by default, returns an error.
+- Long tools use the poll handshake instead of a synchronous wait. The bridge
+  does not implement the reference bridge's three-poll turn-end handoff: the
+  model is told to keep polling until the result lands, and a call that stays
+  running past the bridge's lifetime is abandoned on close.
 - Images attached to the newest user message are forwarded to `agy` as native
   ACP image blocks (data URLs, local paths and `file://` URLs, Anthropic and ACP
   block shapes). The format of a local file comes from its bytes, never its

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -98,6 +99,39 @@ class McpServer(Server):
             raise RuntimeError(response["error"].get("message") or "mcp error")
         return response.get("result") or {}
 
+    def _poll_until_settled(self, text: str) -> str:
+        """Follow the poll handshake when FAKE_AGY_MCP_POLL is on.
+
+        The bridge answers a slow tools/call with STILL RUNNING and a callId;
+        a real agy model calls bridge_poll_result immediately. The marker file
+        lets a test know the first poll is in flight before it settles the call.
+        """
+        if os.environ.get("FAKE_AGY_MCP_POLL") != "1":
+            return text
+        marker = os.environ.get("FAKE_AGY_POLL_MARKER", "")
+        marker_written = False
+        for _ in range(20):
+            match = re.search(r'callId "([^"]+)"', text)
+            if match is None or not text.startswith("STILL RUNNING:"):
+                return text
+            if marker and not marker_written:
+                try:
+                    with open(marker, "w", encoding="utf-8") as handle:
+                        handle.write("polling")
+                except OSError:
+                    pass
+                marker_written = True
+            answer = self._mcp(
+                "tools/call",
+                {"name": "bridge_poll_result", "arguments": {"callId": match.group(1)}},
+            )
+            text = "\n".join(
+                str(part.get("text") or "")
+                for part in answer.get("content") or []
+                if isinstance(part, dict)
+            )
+        return text
+
     def _mcp_notify(self, method: str, params: dict | None = None) -> None:
         _post(
             self.mcp_url,
@@ -133,6 +167,7 @@ class McpServer(Server):
             answer = self._mcp("tools/call", {"name": tool, "arguments": arguments})
             content = answer.get("content") or []
             echoed = "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+            echoed = self._poll_until_settled(echoed)
             update(self.session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": echoed}})
             usage = (
                 {"inputTokens": 0, "outputTokens": 0, "cachedReadTokens": 0}

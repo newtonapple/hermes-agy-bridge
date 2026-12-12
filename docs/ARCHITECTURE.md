@@ -96,16 +96,27 @@ removed when the turn settles.
 
 ## Tool bridge
 
-The bridge exposes a small direct set plus three meta tools:
+The bridge exposes a small direct set plus three meta tools and the
+bridge-owned poll tool:
 
 - `hermes_tool_search` returns matching tool names and descriptions.
 - `hermes_tool_info` returns full schemas, up to 20 at a time.
 - `hermes_tool_call` runs any other Hermes tool by name.
+- `bridge_poll_result` fetches the result of a call that answered STILL
+  RUNNING. It is answered by the bridge itself and is hidden from Hermes tools.
 
-An MCP `tools/call` parks a call with a random id and blocks. The provider
-returns an OpenAI tool call for the real Hermes tool. Hermes executes it and
-sends the result on the next request. The client resolves the parked call with
-that result. The server never executes a Hermes tool itself.
+An MCP `tools/call` parks a call with a random id and waits
+`bridge_escalate_after` (120 seconds by default, under the 150-second park
+budget and below agy's ~180-second MCP wall). If Hermes settles it inside that
+window, the real result returns directly. Otherwise the request answers a
+non-error `STILL RUNNING` text with the call id and the call stays parked. The
+provider returns an OpenAI tool call for the real Hermes tool. Hermes executes
+it and sends the result on the next request. The client resolves the parked
+call with that result; a `bridge_poll_result` request blocked on the same call
+wakes and returns the result on the agy turn that is still open. A settled
+result is retained until a poll takes it. A still-running call is never removed
+by a poll timeout; abandon and bridge close settle or drop it. The server never
+executes a Hermes tool itself.
 
 The MCP listener binds to `127.0.0.1` on a random port with a per-session
 token. `agy` reaches it through the `mcpServers` entry in `session/new` and

@@ -11,17 +11,26 @@ malformed request target, a keep-alive connection that has to be dropped.
 from __future__ import annotations
 
 import json
+import os
+import re
 import socket
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 from . import ROOT  # noqa: F401  # test bootstrap: registers agy_bridge_plugin
 
 from agy_bridge_plugin.bridge.calls import BridgeCallStore
-from agy_bridge_plugin.bridge.catalog import META_CALL, META_INFO, META_SEARCH, Catalog
+from agy_bridge_plugin.bridge.catalog import (
+    META_CALL,
+    META_INFO,
+    META_SEARCH,
+    POLL_TOOL,
+    Catalog,
+)
 from agy_bridge_plugin.bridge.server import (
     BIND_HOST,
     MAX_BODY_BYTES,
@@ -29,6 +38,7 @@ from agy_bridge_plugin.bridge.server import (
     TOKEN_HEADER,
     BridgeServer,
 )
+from agy_bridge_plugin.config import AgyConfig, load_config
 
 DIRECT = ("render_widget", "web_search")
 
@@ -87,6 +97,14 @@ def _text(result: dict) -> str:
     return "\n".join(str(part.get("text") or "") for part in result.get("content") or [])
 
 
+def _still_running_id(text: str) -> str:
+    """The callId quoted by a STILL RUNNING answer."""
+    match = re.search(r'callId "([^"]+)"', text)
+    if match is None:
+        raise AssertionError(f"no callId in {text!r}")
+    return match.group(1)
+
+
 def _mcp(text: str) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
@@ -118,6 +136,54 @@ class CallStoreTest(unittest.TestCase):
         self.assertTrue(result["isError"])
         self.assertIn("turn cancelled", _text(result))
         self.assertIsNone(store.get(call.call_id))
+
+    def test_poll_timeout_keeps_the_call_pollable(self) -> None:
+        store = BridgeCallStore(default_timeout=5.0, escalate_after=0.01, poll_timeout=0.01)
+        call = store.park("read_file", {"path": "/slow"})
+        timed = store.poll(call.call_id, 0.01)
+        self.assertTrue(timed.running)
+        self.assertEqual(timed.call, call)
+        self.assertEqual(store.pending(), [call], "a poll timeout leaves the call parked")
+        self.assertEqual(store.get(call.call_id), call)
+
+        # The result settles while no poll is waiting: it is retained, not
+        # dropped and not reported as pending to the provider again.
+        self.assertTrue(store.resolve(call.call_id, _mcp("finished")))
+        self.assertEqual(store.pending(), [], "a settled call is not handed to Hermes again")
+        self.assertEqual(store.get(call.call_id), call)
+        delivered = store.poll(call.call_id, 0.0)
+        self.assertEqual(delivered.call, call)
+        self.assertEqual(_text(delivered.result), "finished")
+        self.assertIsNone(store.get(call.call_id), "the poll delivery removes the call")
+        self.assertIsNone(store.poll(call.call_id, 0.0).call, "a second poll sees no call")
+
+    def test_poll_delivers_a_settled_result_once(self) -> None:
+        store = BridgeCallStore(default_timeout=5.0)
+        call = store.park("read_file", {})
+        self.assertTrue(store.resolve(call.call_id, _mcp("only once")))
+        first = store.poll(call.call_id, 0.0)
+        self.assertEqual(_text(first.result), "only once")
+        second = store.poll(call.call_id, 0.0)
+        self.assertIsNone(second.call)
+        self.assertIsNone(second.result)
+
+    def test_abandon_before_poll_is_kept(self) -> None:
+        store = BridgeCallStore(default_timeout=5.0)
+        call = store.park("render_widget", {})
+        self.assertTrue(store.abandon(call.call_id, "turn cancelled"))
+        self.assertEqual(store.pending(), [])
+        answer = store.poll(call.call_id, 0.0)
+        self.assertEqual(answer.call, call)
+        self.assertTrue(answer.result["isError"])
+        self.assertIn("turn cancelled", _text(answer.result))
+        self.assertIsNone(store.get(call.call_id))
+
+    def test_unknown_poll_id_is_empty(self) -> None:
+        store = BridgeCallStore(default_timeout=5.0)
+        answer = store.poll("call_missing", 0.0)
+        self.assertIsNone(answer.call)
+        self.assertIsNone(answer.result)
+        self.assertFalse(answer.running)
 
     def test_timeout_drops_the_call_and_a_late_resolve_is_safe(self) -> None:
         store = BridgeCallStore(default_timeout=5.0)
@@ -311,7 +377,7 @@ class ToolRoundTripTest(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(
                 [entry["name"] for entry in listed["result"]["tools"]],
-                ["render_widget", "web_search", META_SEARCH, META_INFO, META_CALL],
+                ["render_widget", "web_search", META_SEARCH, META_INFO, META_CALL, POLL_TOOL],
             )
         finally:
             self.server.close()
@@ -508,7 +574,7 @@ class ToolRoundTripTest(unittest.TestCase):
             self.assertLess(len(body), MAX_BODY_BYTES)
             status, text = _post(self.url, self.token, body)
             self.assertEqual(status, 200)
-            self.assertEqual(len(json.loads(text)["result"]["tools"]), 5)
+            self.assertEqual(len(json.loads(text)["result"]["tools"]), 6)
         finally:
             self.server.close()
 
@@ -539,19 +605,285 @@ class ToolRoundTripTest(unittest.TestCase):
         finally:
             self.server.close()
 
-    def test_park_timeout_returns_is_error_text(self) -> None:
-        self.calls.default_timeout = 0.2
+    def test_fast_call_returns_the_real_result_without_still_running(self) -> None:
+        self.calls.escalate_after = 5.0
+        try:
+            thread, box = self.call_async(
+                {"method": "tools/call", "params": {"name": "render_widget", "arguments": {}}}
+            )
+            call = self.await_parked()[0]
+            self.assertTrue(self.calls.resolve(call.call_id, _mcp("FAST")))
+            thread.join(timeout=10)
+            self.assertEqual(box["response"]["result"]["isError"], False)
+            self.assertEqual(_text(box["response"]["result"]), "FAST")
+            self.assertNotIn("STILL RUNNING", _text(box["response"]["result"]))
+            self.assertIsNone(self.calls.get(call.call_id))
+        finally:
+            self.server.close()
+
+    def test_early_ack_returns_still_running_and_keeps_the_call(self) -> None:
+        self.calls.escalate_after = 0.2
         try:
             status, response = _rpc(
                 self.url, self.token, {"method": "tools/call", "params": {"name": "web_search", "arguments": {}}}
             )
             self.assertEqual(status, 200)
             result = response["result"]
-            self.assertTrue(result["isError"])
-            self.assertIn("TIMEOUT", _text(result))
+            self.assertFalse(result["isError"], "STILL RUNNING is a normal tool result")
+            text = _text(result)
+            self.assertTrue(text.startswith("STILL RUNNING: web_search"), text)
+            call_id = _still_running_id(text)
+            self.assertIn(POLL_TOOL, text)
+            self.assertEqual(self.calls.get(call_id).tool_name, "web_search")
+            self.assertEqual([call.call_id for call in self.calls.pending()], [call_id])
+
+            # The parked call is settled by the Hermes tool result exactly as
+            # before the early ack; the poll that has not happened yet gets it.
+            self.assertTrue(self.calls.resolve(call_id, _mcp("PONG")))
             self.assertEqual(self.calls.pending(), [])
-            call_id = _text(result).split("(")[1].split(")")[0]
-            self.assertFalse(self.calls.resolve(call_id, _mcp("late")))
+            self.assertIsNotNone(self.calls.get(call_id), "a settled result is retained for its poll")
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": POLL_TOOL, "arguments": {"callId": call_id}}},
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(response["result"]["isError"])
+            self.assertEqual(_text(response["result"]), "PONG")
+            self.assertIsNone(self.calls.get(call_id), "poll delivery removes the call")
+
+            # Exactly one delivery: the same id is now unknown.
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": POLL_TOOL, "arguments": {"callId": call_id}}},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(response["result"]["isError"])
+            self.assertIn("no bridge call", _text(response["result"]))
+        finally:
+            self.server.close()
+
+    def test_poll_timeout_returns_still_running_and_leaves_the_call_pollable(self) -> None:
+        self.calls.escalate_after = 0.1
+        self.calls.poll_timeout = 0.2
+        try:
+            status, response = _rpc(
+                self.url, self.token, {"method": "tools/call", "params": {"name": "web_search", "arguments": {}}}
+            )
+            self.assertEqual(status, 200)
+            call_id = _still_running_id(_text(response["result"]))
+
+            started = time.monotonic()
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": POLL_TOOL, "arguments": {"callId": call_id}}},
+            )
+            self.assertEqual(status, 200)
+            self.assertGreaterEqual(time.monotonic() - started, 0.15)
+            self.assertFalse(response["result"]["isError"])
+            text = _text(response["result"])
+            self.assertTrue(text.startswith("STILL RUNNING: web_search"), text)
+            self.assertEqual(_still_running_id(text), call_id)
+            self.assertIsNotNone(self.calls.get(call_id), "a poll timeout must not remove the call")
+            self.assertEqual([call.call_id for call in self.calls.pending()], [call_id])
+
+            self.assertTrue(self.calls.resolve(call_id, _mcp("LATE")))
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": POLL_TOOL, "arguments": {"callId": call_id}}},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(_text(response["result"]), "LATE")
+            self.assertIsNone(self.calls.get(call_id))
+        finally:
+            self.server.close()
+
+    def test_unknown_poll_call_id_is_a_clear_error(self) -> None:
+        try:
+            for arguments in ({"callId": "call_missing"}, {}, {"callId": "   "}, {"callId": 7}):
+                status, response = _rpc(
+                    self.url,
+                    self.token,
+                    {"method": "tools/call", "params": {"name": POLL_TOOL, "arguments": arguments}},
+                )
+                self.assertEqual(status, 200, arguments)
+                self.assertTrue(response["result"]["isError"], arguments)
+                text = _text(response["result"])
+                if isinstance(arguments, dict) and arguments.get("callId") == "call_missing":
+                    self.assertIn("call_missing", text)
+                    self.assertIn("no bridge call", text)
+                else:
+                    self.assertIn("callId", text)
+                self.assertEqual(self.calls.pending(), [])
+        finally:
+            self.server.close()
+
+    def test_poll_tool_is_never_parked_for_hermes(self) -> None:
+        self.calls.escalate_after = 0.1
+        self.calls.poll_timeout = 5.0
+        try:
+            status, response = _rpc(
+                self.url, self.token, {"method": "tools/call", "params": {"name": "web_search", "arguments": {}}}
+            )
+            self.assertEqual(status, 200)
+            call_id = _still_running_id(_text(response["result"]))
+
+            # A polling request is answered in-process: while it is blocked, the
+            # only parked call is still the original Hermes tool.
+            started = threading.Event()
+            original_poll = self.calls.poll
+            call_id_seen = call_id
+
+            def signaling_poll(call_id: str, timeout: float):
+                if call_id == call_id_seen:
+                    started.set()
+                return original_poll(call_id, timeout)
+
+            self.calls.poll = signaling_poll
+            thread, box = self.call_async(
+                {"method": "tools/call", "params": {"name": POLL_TOOL, "arguments": {"callId": call_id}}}
+            )
+            self.assertTrue(started.wait(5), "the poll request never reached the store")
+            self.assertEqual([call.call_id for call in self.calls.pending()], [call_id])
+            self.assertTrue(self.calls.resolve(call_id, _mcp("POLLED")))
+            thread.join(timeout=10)
+            self.assertEqual(_text(box["response"]["result"]), "POLLED")
+            self.assertEqual(self.calls.pending(), [])
+        finally:
+            self.server.close()
+
+    def test_poll_tool_is_listed_and_a_hermes_collision_is_hidden(self) -> None:
+        try:
+            swapped = Catalog(
+                [_tool("render_widget"), _tool(POLL_TOOL, "a Hermes tool with the same name")],
+                direct_names=("render_widget",),
+            )
+            self.server.set_catalog(swapped)
+            listed = _rpc(self.url, self.token, {"method": "tools/list", "params": {}})[1]["result"]["tools"]
+            rows = [entry for entry in listed if entry["name"] == POLL_TOOL]
+            self.assertEqual(len(rows), 1)
+            self.assertIn("STILL RUNNING", rows[0]["description"])
+            self.assertNotIn("a Hermes tool with the same name", [entry["description"] for entry in listed])
+            self.assertIsNone(self.server.catalog.resolve(POLL_TOOL))
+        finally:
+            self.server.close()
+
+    def test_close_wakes_a_poll_waiter(self) -> None:
+        self.calls.escalate_after = 0.1
+        self.calls.poll_timeout = 10.0
+        try:
+            status, response = _rpc(
+                self.url, self.token, {"method": "tools/call", "params": {"name": "web_search", "arguments": {}}}
+            )
+            self.assertEqual(status, 200)
+            call_id = _still_running_id(_text(response["result"]))
+            started = threading.Event()
+            original_wait = self.calls._wake.wait
+
+            def signaling_wait(timeout: float | None = None):
+                # Wait is entered with the store lock held, so abandon() cannot
+                # run until this waiter is queued: close cannot discard first.
+                started.set()
+                return original_wait(timeout)
+
+            self.calls._wake.wait = signaling_wait
+            thread, box = self.call_async(
+                {"method": "tools/call", "params": {"name": POLL_TOOL, "arguments": {"callId": call_id}}}
+            )
+            self.assertTrue(started.wait(5), "the poll waiter never reached the store")
+            self.server.close()
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive(), "a poll waiter outlived close()")
+            self.assertTrue(box["response"]["result"]["isError"])
+            self.assertIn("BRIDGE CLOSED", _text(box["response"]["result"]))
+            self.assertIsNone(self.calls.get(call_id))
+        finally:
+            self.server.close()
+
+    def test_poll_after_close_reports_bridge_closed(self) -> None:
+        self.calls.escalate_after = 0.1
+        try:
+            status, response = _rpc(
+                self.url, self.token, {"method": "tools/call", "params": {"name": "web_search", "arguments": {}}}
+            )
+            self.assertEqual(status, 200)
+            call_id = _still_running_id(_text(response["result"]))
+            self.server.close()
+            result = self.server.call_tool({"name": POLL_TOOL, "arguments": {"callId": call_id}})
+            self.assertTrue(result["isError"])
+            self.assertIn("BRIDGE CLOSED", _text(result))
+            self.assertNotIn("no bridge call", _text(result))
+        finally:
+            self.server.close()
+
+    def test_poll_that_misses_a_call_during_close_reports_bridge_closed(self) -> None:
+        self.calls.escalate_after = 0.1
+        try:
+            status, response = _rpc(
+                self.url, self.token, {"method": "tools/call", "params": {"name": "web_search", "arguments": {}}}
+            )
+            self.assertEqual(status, 200)
+            call_id = _still_running_id(_text(response["result"]))
+            original_poll = self.calls.poll
+            polled = threading.Event()
+
+            def polling_through_close(call_id: str, timeout: float):
+                # close() discards the parked id while this poll is inside the
+                # store: the empty PollResult is shutdown, not a wrong callId.
+                polled.set()
+                self.server.close()
+                return original_poll(call_id, timeout)
+
+            self.calls.poll = polling_through_close
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": POLL_TOOL, "arguments": {"callId": call_id}}},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(polled.is_set(), "the poll never reached the store")
+            self.assertTrue(response["result"]["isError"])
+            self.assertIn("BRIDGE CLOSED", _text(response["result"]))
+            self.assertNotIn("no bridge call", _text(response["result"]))
+        finally:
+            self.server.close()
+
+    def test_close_drops_a_settled_result_nobody_polled(self) -> None:
+        self.calls.escalate_after = 0.1
+        try:
+            status, response = _rpc(
+                self.url, self.token, {"method": "tools/call", "params": {"name": "web_search", "arguments": {}}}
+            )
+            self.assertEqual(status, 200)
+            call_id = _still_running_id(_text(response["result"]))
+            self.assertTrue(self.calls.resolve(call_id, _mcp("UNPOLLED")))
+            self.assertIsNotNone(self.calls.get(call_id))
+            self.server.close()
+            self.assertIsNone(self.calls.get(call_id))
+        finally:
+            self.server.close()
+
+    def test_hermes_tool_call_on_the_poll_tool_is_a_clear_error(self) -> None:
+        try:
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {
+                    "method": "tools/call",
+                    "params": {"name": META_CALL, "arguments": {"name": POLL_TOOL}},
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(response["result"]["isError"])
+            text = _text(response["result"])
+            self.assertIn(POLL_TOOL, text)
+            self.assertIn("bridge tool", text)
+            self.assertIn("call_mcp_tool", text)
+            self.assertNotIn("hermes_tool_search", text)
+            self.assertEqual(self.calls.pending(), [])
         finally:
             self.server.close()
 
@@ -701,7 +1033,7 @@ class ToolRoundTripTest(unittest.TestCase):
             swapped = Catalog([_tool("skill_view"), _tool("brand_new_tool")], direct_names=("skill_view",))
             self.server.set_catalog(swapped)
             names = [entry["name"] for entry in _rpc(self.url, self.token, {"method": "tools/list", "params": {}})[1]["result"]["tools"]]
-            self.assertEqual(names, ["skill_view", META_SEARCH, META_INFO, META_CALL])
+            self.assertEqual(names, ["skill_view", META_SEARCH, META_INFO, META_CALL, POLL_TOOL])
 
             thread, box = self.call_async(
                 {"method": "tools/call", "params": {"name": "brand_new_tool", "arguments": {}}}
@@ -837,6 +1169,46 @@ class ToolRoundTripTest(unittest.TestCase):
                 self.assertIn(b" 401 ", self.status_of(head))
         finally:
             server.close()
+
+
+class PollConfigTest(unittest.TestCase):
+    """The old park budget stays accepted; the handshake adds two new budgets."""
+
+    def test_defaults_keep_the_park_timeout_and_add_poll_budgets(self) -> None:
+        config = AgyConfig()
+        self.assertEqual(config.bridge_park_timeout, 150.0)
+        self.assertEqual(config.bridge_escalate_after, 120.0)
+        self.assertEqual(config.bridge_poll_timeout, 110.0)
+        # Normal live tools finish well inside the early-ack window: a shorter
+        # one would add a model turn and a poll to every 50-110 s call. The
+        # window still fires before agy's ~180 s MCP wall.
+        store = BridgeCallStore()
+        self.assertEqual(store.escalate_after, 120.0)
+        self.assertEqual(store.early_ack_timeout, 120.0)
+        self.assertLess(store.early_ack_timeout, store.default_timeout)
+        self.assertLess(store.default_timeout, 180.0)
+
+    def test_environment_overrides_the_bridge_budgets(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGY_BRIDGE_PARK_TIMEOUT": "90",
+                "AGY_BRIDGE_ESCALATE_AFTER": "5",
+                "AGY_BRIDGE_POLL_TIMEOUT": "60",
+            },
+        ):
+            config = load_config()
+        self.assertEqual(config.bridge_park_timeout, 90.0)
+        self.assertEqual(config.bridge_escalate_after, 5.0)
+        self.assertEqual(config.bridge_poll_timeout, 60.0)
+
+    def test_early_ack_is_capped_by_the_old_park_budget(self) -> None:
+        store = BridgeCallStore(default_timeout=3.0, escalate_after=120.0, poll_timeout=110.0)
+        self.assertEqual(store.early_ack_timeout, 3.0)
+        store = BridgeCallStore(default_timeout=90.0, escalate_after=120.0, poll_timeout=110.0)
+        self.assertEqual(store.early_ack_timeout, 90.0)
+        store = BridgeCallStore(default_timeout=150.0, escalate_after=200.0, poll_timeout=110.0)
+        self.assertEqual(store.early_ack_timeout, 150.0)
 
 
 if __name__ == "__main__":

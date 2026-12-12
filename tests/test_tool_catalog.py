@@ -14,6 +14,7 @@ from agy_bridge_plugin.bridge.catalog import (
     META_INFO,
     META_SEARCH,
     META_TOOL_NAMES,
+    POLL_TOOL,
     SEARCH_LIMIT_DEFAULT,
     SEARCH_LIMIT_MAX,
     SEARCH_LIMIT_MIN,
@@ -118,7 +119,8 @@ class ParseTest(unittest.TestCase):
     def test_empty_catalog_is_valid(self) -> None:
         catalog = Catalog([])
         self.assertEqual((catalog.all_names, catalog.direct_names), ((), ()))
-        self.assertEqual(len(catalog.mcp_tools()), len(META_TOOL_NAMES))
+        self.assertEqual(len(catalog.mcp_tools()), len(META_TOOL_NAMES) + 1)
+        self.assertIn(POLL_TOOL, [entry["name"] for entry in catalog.mcp_tools()])
 
 
 class DirectSetTest(unittest.TestCase):
@@ -183,11 +185,11 @@ class VisibilityTest(unittest.TestCase):
 
 
 class McpToolsTest(unittest.TestCase):
-    def test_payload_is_direct_plus_meta(self) -> None:
+    def test_payload_is_direct_plus_bridge_tools(self) -> None:
         catalog = Catalog(TOOLS, direct_names=("web_search", "read_file"))
         self.assertEqual(
             [entry["name"] for entry in catalog.mcp_tools()],
-            ["web_search", "read_file", META_SEARCH, META_INFO, META_CALL],
+            ["web_search", "read_file", META_SEARCH, META_INFO, META_CALL, POLL_TOOL],
         )
 
     def test_entries_have_the_mcp_shape(self) -> None:
@@ -204,8 +206,24 @@ class McpToolsTest(unittest.TestCase):
         self.assertEqual(entries[META_INFO]["properties"]["names"]["items"], {"type": "string"})
         self.assertEqual(entries[META_CALL]["required"], ["name"])
         self.assertEqual(entries[META_CALL]["properties"]["arguments_json"]["type"], "string")
-        for name in META_TOOL_NAMES:
+        self.assertEqual(entries[POLL_TOOL]["required"], ["callId"])
+        self.assertEqual(entries[POLL_TOOL]["properties"]["callId"]["type"], "string")
+        for name in (*META_TOOL_NAMES, POLL_TOOL):
             self.assertIs(entries[name]["additionalProperties"], False)
+
+    def test_poll_tool_is_bridge_owned_never_a_live_tool(self) -> None:
+        catalog = Catalog(TOOLS + [_tool(POLL_TOOL, "a Hermes tool with the same name")])
+        self.assertNotIn(POLL_TOOL, catalog.all_names)
+        self.assertIsNone(catalog.resolve(POLL_TOOL))
+        rows = [entry for entry in catalog.mcp_tools() if entry["name"] == POLL_TOOL]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("STILL RUNNING", rows[0]["description"])
+        with self.assertRaises(ValueError) as caught:
+            catalog.parse_meta_call(META_CALL, {"name": POLL_TOOL})
+        message = str(caught.exception)
+        self.assertIn(f"{POLL_TOOL} is a bridge tool", message)
+        self.assertIn("call_mcp_tool", message)
+        self.assertNotIn("hermes_tool_search", message, "the poll tool is not searchable")
 
     def test_payload_is_a_fresh_copy(self) -> None:
         catalog = Catalog(TOOLS, direct_names=("web_search",))

@@ -85,9 +85,19 @@ class AgyConfig:
     telemetry: bool = True
     # Prompt budget for one ACP turn.
     turn_timeout: float = 900.0
-    # How long the bridge holds one parked MCP call for Hermes to answer.
-    # Must stay below agy's ~180 s MCP client wall.
+    # Maximum initial wait for a tools/call, retained for config compatibility.
+    # The early-ack window is bridge_escalate_after; this caps it so no HTTP
+    # request is held longer than the configured park budget.
     bridge_park_timeout: float = 150.0
+    # Seconds a normal MCP tool call waits synchronously before answering
+    # STILL RUNNING and parking the call for bridge_poll_result. Most tool calls
+    # finish inside this window, so they keep the direct path with no extra
+    # model turn and poll. It stays under bridge_park_timeout and agy's ~180 s
+    # MCP client wall for the calls that do escalate.
+    bridge_escalate_after: float = 120.0
+    # Seconds one bridge_poll_result request waits for a parked call to settle.
+    # The call stays parked when this window elapses.
+    bridge_poll_timeout: float = 110.0
     direct_tools: tuple[str, ...] = DEFAULT_DIRECT_TOOLS
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -139,6 +149,8 @@ def load_config() -> AgyConfig:
         "max_snapshot_bytes": "AGY_MAX_SNAPSHOT_BYTES",
         "turn_timeout": "AGY_TURN_TIMEOUT",
         "bridge_park_timeout": "AGY_BRIDGE_PARK_TIMEOUT",
+        "bridge_escalate_after": "AGY_BRIDGE_ESCALATE_AFTER",
+        "bridge_poll_timeout": "AGY_BRIDGE_POLL_TIMEOUT",
     }
     for name, env in env_names.items():
         if env in os.environ:

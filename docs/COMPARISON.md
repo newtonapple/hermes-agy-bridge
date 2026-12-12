@@ -58,9 +58,22 @@ with a `callId`. The `bridge_poll_result` tool waits up to 110 seconds and
 polls. After three still-running answers the result is handed off as the next
 message. Escalated calls get 30 minutes.
 
-This plugin parks a call for `bridge_park_timeout`, 150 seconds by default,
-then returns an error. Fast tools are fine. A long build or delegation can
-lose its result. A poll tool and turn-end handoff are the next feature to add.
+This plugin now uses the same handshake for its normal path, with a longer
+early-ack window. A `tools/call` waits `bridge_escalate_after` (120 seconds by
+default): the live session's terminal calls often run 50-110 seconds, so a
+20-second window would add a model turn and a poll to each one. A call that has
+not settled answers `STILL RUNNING` with its call id and stays parked. The model
+calls `bridge_poll_result`, which waits up to `bridge_poll_timeout` (110
+seconds) and returns the real Hermes tool result as soon as the Hermes tool
+settles it. The poll tool is bridge-owned, listed in `tools/list`, never
+routed to Hermes, and hidden from a Hermes tool of the same name. A settled
+result stays available until a poll takes it, and a still-running call is
+never removed by a poll timeout.
+
+This plugin does not implement the Pi bridge's three-poll turn-end handoff or
+its 30-minute escalated TTL. The provider prompt tells the model to keep
+polling until the result arrives, and bridge close abandons an outstanding
+call.
 
 ## Model selection
 
