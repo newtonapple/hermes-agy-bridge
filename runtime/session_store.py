@@ -33,6 +33,9 @@ class SessionRecord:
     model: str = ""
     thinking: str = ""
     mode: str = ""
+    #: Fingerprint of the compaction handoff this native session was seeded for.
+    #: A resumed session reads it back so the same handoff never rotates it again.
+    compaction_fingerprint: str = ""
     created_at: float = 0.0
     last_turn_at: float = 0.0
 
@@ -93,6 +96,7 @@ def _record_from_dict(raw: Any) -> SessionRecord | None:
         model=text("model"),
         thinking=text("thinking"),
         mode=text("mode"),
+        compaction_fingerprint=text("compaction_fingerprint"),
         created_at=number("created_at"),
         last_turn_at=number("last_turn_at"),
     )

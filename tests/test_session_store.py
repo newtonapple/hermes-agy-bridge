@@ -39,6 +39,7 @@ class SessionStoreTest(unittest.TestCase):
             model="gemini-4-neon",
             thinking="high",
             mode="default",
+            compaction_fingerprint="fp-1",
             created_at=100.0,
             last_turn_at=250.5,
         )

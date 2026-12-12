@@ -51,6 +51,24 @@ ID_DELIMITER = "|"
 #: Largest image accepted in one prompt, decoded. Matches Hermes' own data-URL cap.
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
+#: Bracketed head Hermes puts on every shipped compaction handoff. The marker
+#: alone is not enough: a user may quote it while discussing compaction.
+COMPACTION_MARKER = "[CONTEXT COMPACTION — REFERENCE ONLY]"
+
+#: The fixed sentence every shipped handoff carries after the marker. A real
+#: user prompt only counts as a summary when its text *opens* with this whole
+#: opening, not merely with the marker or a mention of it.
+COMPACTION_SUMMARY_OPENING = (
+    COMPACTION_MARKER + " Earlier turns were compacted into the summary below."
+)
+
+#: Header Hermes puts in front of the kept tail when it merges the handoff into
+#: that first kept row instead of shipping a separate summary row.
+MERGED_PRIOR_CONTEXT_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
+
+#: The delimiter that separates the kept tail from the merged summary below it.
+MERGED_SUMMARY_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+
 #: Content part types that declare an image.
 IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
 
@@ -144,6 +162,19 @@ class TurnAction:
     text: str = ""
     call_id: str = ""
     result: str = ""
+
+
+@dataclass(frozen=True)
+class CompactionSummary:
+    """A Hermes compaction handoff: its position and content identity.
+
+    The fingerprint lets one conversation rotate for a handoff once and then
+    stay in the fresh native session while the same summary remains in the
+    transcript.
+    """
+
+    index: int
+    fingerprint: str
 
 
 # ── content extraction ─────────────────────────────────────────
@@ -857,6 +888,47 @@ def latest_user_turn(messages: list[dict]) -> UserTurn | None:
 
 
 # ── routing ───────────────────────────────────────────────────
+
+
+def latest_compaction_summary(messages: list[dict]) -> CompactionSummary | None:
+    """The newest Hermes compaction handoff in *messages*, or None.
+
+    A handoff is a user or assistant row whose visible text *opens* with
+    :data:`COMPACTION_SUMMARY_OPENING` (the bracketed marker plus Hermes' fixed
+    next sentence); tool rows and assistant rows that issued tool calls are live
+    output, not a handoff. Hermes may also merge the handoff into the first kept
+    tail row behind :data:`MERGED_PRIOR_CONTEXT_HEADER` and
+    :data:`MERGED_SUMMARY_DELIMITER`; that form counts only when the text after
+    the delimiter opens with the summary opening. Leading whitespace is ignored.
+    Scanning newest-first returns the handoff that produced the current
+    transcript even after the newest user prompt follows it. A prompt that
+    merely mentions or quotes the marker or delimiter is an ordinary turn.
+
+    The fingerprint is the summary text alone: the kept tail in front of a merged
+    handoff is ordinary context and must not change the identity of the handoff.
+    """
+    if not isinstance(messages, (list, tuple)):
+        return None
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if not isinstance(message, dict):
+            continue
+        role = _clean_str(message.get("role")).lower()
+        if role not in {"user", "assistant"} or message.get("tool_calls"):
+            continue
+        text = _content_text(message.get("content")).lstrip()
+        if text.startswith(COMPACTION_SUMMARY_OPENING):
+            summary_text = text
+        elif text.startswith(MERGED_PRIOR_CONTEXT_HEADER) and MERGED_SUMMARY_DELIMITER in text:
+            after = text.split(MERGED_SUMMARY_DELIMITER, 1)[1].lstrip()
+            if not after.startswith(COMPACTION_SUMMARY_OPENING):
+                continue
+            summary_text = after
+        else:
+            continue
+        digest = hashlib.sha256(summary_text.encode("utf-8", "replace")).hexdigest()[:32]
+        return CompactionSummary(index=index, fingerprint=digest)
+    return None
 
 
 def latest_user_text(messages: list[dict]) -> str:

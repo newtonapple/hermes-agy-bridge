@@ -49,6 +49,17 @@
 Native tool events never retire the session. They update telemetry and, when a
 turn ends without assistant text, may supply a short fallback message.
 
+## Compaction
+
+Hermes can rewrite its transcript around a compaction summary. Continuing the
+old native `agy` session would keep the pre-compaction context alive, so the
+client detects the handoff, starts one fresh native session per summary and
+seeds it through the same bounded snapshot path. The summary fingerprint is
+stored with the session record, so a resumed process does not rotate again for
+the same handoff. The last positive native occupancy survives the rotation and
+is reported through `initial_prompt_tokens`, keeping Hermes' estimate anchored
+while the fresh session has no usage reading yet.
+
 ## Model selection
 
 `agy` exposes two axes. `configOptions.model` holds the base ids and
@@ -120,10 +131,15 @@ survive bypass are in [PERMISSIONS.md](PERMISSIONS.md).
 ## Recovery
 
 The session store keeps only a native session id, the model, the thinking
-level and timestamps. It never stores prompt text. When `session/load` fails,
-the client deletes the record and starts a new session with a snapshot capped
-at `max_snapshot_bytes`, 64 KiB by default. The snapshot keeps the newest
-messages and drops or clips older ones.
+level, the compaction fingerprint and timestamps. It never stores prompt text.
+When `session/load` fails, the client deletes the record and starts a new
+session with a snapshot capped at `max_snapshot_bytes`, 64 KiB by default. The
+snapshot keeps the newest messages and drops or clips older ones.
+
+Hermes' automatic background memory/skill review runs on a `bg-review` thread
+under the main session key. It is isolated into a one-shot ephemeral
+conversation, seeded once with the bounded snapshot, so it cannot share or
+close the main turn's native session.
 
 ## Security and ToS
 

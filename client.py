@@ -27,7 +27,13 @@ from .bridge.server import BridgeServer
 from .bridge.calls import BridgeCallStore
 from .bridge.catalog import Catalog
 from .config import AgyConfig, cache_dir, load_config
-from .history.projection import classify_turn, image_fingerprint, latest_user_text, latest_user_turn
+from .history.projection import (
+    classify_turn,
+    image_fingerprint,
+    latest_compaction_summary,
+    latest_user_text,
+    latest_user_turn,
+)
 from .history.snapshots import render_snapshot
 from .models import (
     DEFAULT_THOUGHT_LEVEL,
@@ -247,6 +253,10 @@ def conversation_key(messages: list[dict], cwd: str) -> str:
     return "sha256:" + hashlib.sha256(f"{cwd}\0{opening}".encode()).hexdigest()
 
 
+#: Prefix of the one-shot conversation an automatic background review uses.
+_BACKGROUND_REVIEW_KEY_PREFIX = "review:"
+
+
 def _auxiliary_conversation_key() -> str:
     """Ephemeral key for a Hermes auxiliary call, or "" outside one.
 
@@ -275,6 +285,26 @@ def _auxiliary_conversation_key() -> str:
     if request_id:
         return f"aux:{task or 'unknown'}:{request_id}:{nonce}"
     return f"aux:{task or 'unknown'}:{nonce}"
+
+
+def _background_review_conversation_key(*, thread_name: str = "") -> str:
+    """Ephemeral key for Hermes' automatic background memory/skill review.
+
+    Hermes runs that review on a thread named ``bg-review`` (and its idle queue
+    as ``bg-review-idle-queue``) using the main session key, so the normal
+    resolution would hand it the live main conversation. The review may close
+    or recover that transport while the main turn is using it; it gets its own
+    one-shot conversation instead. Only the ``bg-review`` prefix is isolated:
+    the main turn, delegated subagents and every other thread keep their normal
+    conversation. The name is captured at dispatch because Hermes caches clients
+    and an awaited call runs on a worker thread, where the caller's own thread
+    name is gone.
+    """
+    name = str(thread_name or "")
+    if not name.startswith("bg-review"):
+        return ""
+    identity = _session_env("HERMES_SESSION_KEY") or _session_env("HERMES_SESSION_ID")
+    return f"{_BACKGROUND_REVIEW_KEY_PREFIX}{identity or 'unknown'}:{uuid.uuid4().hex[:8]}"
 
 
 def _system_text(messages: list[dict], limit: int = 12000) -> str:
@@ -441,6 +471,10 @@ class Conversation:
         self.agy_mode = ""
         self._initialized = False
         self.needs_snapshot = False
+        #: Fingerprint of the compaction handoff this conversation already
+        #: rotated for. A second turn carrying the same summary must stay in
+        #: the fresh native session rather than rotate again.
+        self.compaction_fingerprint = ""
 
     @property
     def pool_key(self) -> str:
@@ -498,7 +532,15 @@ class Conversation:
         self.transport.request("initialize", INITIALIZE_PARAMS, timeout=60.0)
         self._initialized = True
 
-    def ensure_session(self) -> AcpSession:
+    def ensure_session(self, *, preserve_occupancy: bool = False) -> AcpSession:
+        """The live native session, resumed from the durable record when possible.
+
+        ``preserve_occupancy`` is opt-in: a recovery or compaction rebuild keeps
+        the last positive native occupancy so Hermes' usage anchor still prices
+        the bounded snapshot. It survives here whenever a snapshot is about to
+        seed the new session (``needs_snapshot``), because that snapshot is the
+        context the anchor describes. A genuinely cold session drops it.
+        """
         if self.session is not None and getattr(self.transport, "alive", True):
             return self.session
         if self.session is not None:
@@ -526,6 +568,7 @@ class Conversation:
                     mcp_servers=self._mcp_servers(),
                 )
                 self.session_fresh = False
+                self.compaction_fingerprint = record.compaction_fingerprint
                 self._seed_available_models(session)
                 self._restore_resume_selection(session, record)
                 self.telemetry.emit("session_resumed")
@@ -537,10 +580,15 @@ class Conversation:
                 session = None
         if session is None:
             session = AcpSession.new(self.transport, cwd=self.cwd, mcp_servers=self._mcp_servers())
-            # A fresh native session has reported no occupancy yet; an anchor
-            # from the session that failed to load must not follow it here.
+            # A fresh native session has reported no occupancy yet. The last
+            # positive reading survives only for a recovery or compaction that
+            # seeded this session from a snapshot, or is about to (recovery and
+            # the failed-resume path set ``needs_snapshot``). ``_new_session``
+            # opts in explicitly; every cold session starts at zero.
             self.context_used = 0
-            self.last_context_used = 0
+            if not (preserve_occupancy or self.needs_snapshot):
+                self.last_context_used = 0
+            self.compaction_fingerprint = ""
             self.session_fresh = True
             self.current_model = ""
             self.current_level = ""
@@ -767,6 +815,7 @@ class Conversation:
                         model=resolved,
                         thinking=accepted_level,
                         mode=self.config.mode,
+                        compaction_fingerprint=self.compaction_fingerprint,
                         created_at=time.time(),
                         last_turn_at=time.time(),
                     ),
@@ -834,7 +883,17 @@ class Conversation:
             blocks.append({"type": "text", "text": text})
         return blocks
 
-    def _new_session(self) -> AcpSession:
+    def _new_session(self, *, preserve_occupancy: bool = False) -> AcpSession:
+        """Replace the native session; the durable record is dropped.
+
+        ``preserve_occupancy`` is opt-in: a recovery or compaction rotation
+        keeps the last positive native occupancy so Hermes' usage anchor still
+        prices the bounded snapshot. A genuinely new conversation starts from
+        zero.
+        """
+        if not preserve_occupancy:
+            self.context_used = 0
+            self.last_context_used = 0
         if self.session is not None:
             try:
                 self.session.close()
@@ -848,22 +907,74 @@ class Conversation:
         self.current_base = ""
         if self.persist and self.record_key:
             self.store.delete(self.profile, self.record_key)
-        return self.ensure_session()
+        return self.ensure_session(preserve_occupancy=preserve_occupancy)
 
     def _recover(self, messages: list[dict], text: str) -> Turn:
         """Rebuild the native session and seed it with a bounded snapshot.
 
         No image rides a recovery: a snapshot is text-only history, and an image
-        from an earlier turn is a picture agy already answered.
+        from an earlier turn is a picture agy already answered. The last native
+        occupancy survives the rotation: the next fallback usage still anchors
+        Hermes' estimate on it until agy reports a fresh reading.
         """
         snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
-        session = self._new_session()
+        session = self._new_session(preserve_occupancy=True)
         self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
         blocks = self._seed_blocks(messages, text)
         if snapshot:
             blocks.append({"type": "text", "text": snapshot})
         self.prompt = session.prompt(blocks)
+        self._claim_compaction_seed(messages)
         self.prompt_started_at = time.monotonic()
+        return self.prompt
+
+    def _claim_compaction_seed(self, messages: list[dict]) -> None:
+        """Record the handoff a fresh snapshot already covers.
+
+        Recovery and the failed-resume snapshot path rebuild the native session
+        from the compacted transcript; the next user prompt must not rotate
+        again for that same summary.
+        """
+        summary = latest_compaction_summary(messages)
+        if summary is not None:
+            self.compaction_fingerprint = summary.fingerprint
+
+    def _seed_compaction_turn(
+        self,
+        session: AcpSession,
+        messages: list[dict],
+        text: str,
+        images: list[dict[str, Any]],
+        previous_occupancy: int,
+    ) -> Turn:
+        """Seed a rotated session with the bounded snapshot and this turn's prompt.
+
+        The summary row is already in *messages*, so the snapshot is the history
+        Hermes kept after compaction, never the pre-compaction transcript. The
+        newest user prompt travels beside it once, with its own images; the
+        snapshot itself stays text-only and inside the configured byte bound.
+        """
+        snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
+        blocks = self._seed_blocks(messages, text, images)
+        if snapshot:
+            blocks.append({"type": "text", "text": snapshot})
+        self.prompt = session.prompt(blocks)
+        self._claim_compaction_seed(messages)
+        self.prompt_started_at = time.monotonic()
+        self.session_fresh = False
+        self.needs_snapshot = False
+        self.turn_count += 1
+        self.telemetry.emit(
+            "compaction_rotate",
+            snapshot_bytes=len(snapshot.encode()),
+            previous_occupancy=previous_occupancy,
+        )
+        self.telemetry.emit(
+            "turn_start",
+            prompt_bytes=sum(len(str(block.get("text") or "")) for block in blocks),
+            fresh=True,
+            images=len(images),
+        )
         return self.prompt
 
     # ── turn ───────────────────────────────────────────────────
@@ -885,6 +996,7 @@ class Conversation:
             if tools:
                 self.catalog = Catalog(tools, direct_names=self.config.direct_tools, hidden=_INTERNAL_HIDDEN)
                 _set_catalog(self.server, self.catalog)
+            had_session = self.session is not None and getattr(self.transport, "alive", True)
             session = self.ensure_session()
             bypass = _hermes_approval_bypass(self.hermes_session_key)
             self._sync_agy_mode(session, bypass)
@@ -898,6 +1010,24 @@ class Conversation:
                 and self._is_continue_nudge(messages)
             ):
                 return self._continue_turn(session, timeout)
+
+            summary = latest_compaction_summary(messages)
+            new_summary = (
+                action.kind == "prompt_user"
+                and summary is not None
+                and summary.fingerprint != self.compaction_fingerprint
+            )
+            # A handoff rotates the native session exactly once, and only away
+            # from a warm or resumed native session. A tool-result turn keeps the
+            # in-flight turn it answers; the next user prompt rotates then. The
+            # same summary fingerprint never rotates twice. Ephemeral
+            # (``persist=False``) conversations never rotate: their one session
+            # is still cold, so there is nothing stale to rotate away from.
+            rotate_fingerprint = (
+                summary.fingerprint
+                if new_summary and self.persist and (had_session or not self.session_fresh)
+                else ""
+            )
 
             if action.kind == "resolve_tool":
                 text = preserve_directives(action.result)
@@ -942,32 +1072,54 @@ class Conversation:
                     except AcpError:
                         pass
                     self.prompt = None
-                fresh = self.session_fresh
-                self.session_fresh = False
-                text_block = [{"type": "text", "text": prompt_text}] if prompt_text else []
-                blocks = (
-                    self._seed_blocks(messages, prompt_text, images)
-                    if fresh
-                    else [*images, *text_block]
-                )
-                if self.needs_snapshot:
-                    # The native session was unrecoverable: seed this fresh
-                    # session with a bounded snapshot, never the full transcript.
-                    snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
-                    self.needs_snapshot = False
-                    self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
-                    if snapshot:
-                        blocks.append({"type": "text", "text": snapshot})
-                self.prompt = session.prompt(blocks)
-                self.prompt_started_at = time.monotonic()
-                self.turn_count += 1
-                turn = self.prompt
-                self.telemetry.emit(
-                    "turn_start",
-                    prompt_bytes=sum(len(str(block.get("text") or "")) for block in blocks),
-                    fresh=fresh,
-                    images=len(images),
-                )
+                if new_summary and self.persist and not had_session and self.session_fresh:
+                    # A cold persistent session seeded from the compacted
+                    # transcript: this one fresh native session is the seed, so
+                    # snapshot it once instead of rotating to a second session.
+                    self.needs_snapshot = True
+                if rotate_fingerprint:
+                    # Hermes compacted its transcript. The old native session
+                    # still holds the pre-compaction history, so continuing it
+                    # keeps the full context alive; start fresh and seed the
+                    # summary plus the newest prompt through the bounded path.
+                    previous_occupancy = self._native_occupancy()
+                    session = self._new_session(preserve_occupancy=True)
+                    # Before ``apply_model`` saves the new record, so a resume of
+                    # this rotated session reads the handoff back and stays put.
+                    self.compaction_fingerprint = rotate_fingerprint
+                    self._sync_agy_mode(session, bypass)
+                    self.apply_model(session, model, effort)
+                    turn = self._seed_compaction_turn(
+                        session, messages, prompt_text, images, previous_occupancy
+                    )
+                else:
+                    fresh = self.session_fresh
+                    self.session_fresh = False
+                    text_block = [{"type": "text", "text": prompt_text}] if prompt_text else []
+                    blocks = (
+                        self._seed_blocks(messages, prompt_text, images)
+                        if fresh
+                        else [*images, *text_block]
+                    )
+                    if self.needs_snapshot:
+                        # The native session was unrecoverable: seed this fresh
+                        # session with a bounded snapshot, never the full transcript.
+                        snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
+                        self.needs_snapshot = False
+                        self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
+                        if snapshot:
+                            blocks.append({"type": "text", "text": snapshot})
+                    self.prompt = session.prompt(blocks)
+                    self._claim_compaction_seed(messages)
+                    self.prompt_started_at = time.monotonic()
+                    self.turn_count += 1
+                    turn = self.prompt
+                    self.telemetry.emit(
+                        "turn_start",
+                        prompt_bytes=sum(len(str(block.get("text") or "")) for block in blocks),
+                        fresh=fresh,
+                        images=len(images),
+                    )
 
             return self._await_turn(turn, timeout)
 
@@ -998,6 +1150,7 @@ class Conversation:
                             # option reads it back as the session's current one.
                             thinking=self.current_level,
                             mode=self.config.mode,
+                            compaction_fingerprint=self.compaction_fingerprint,
                             created_at=time.time(),
                             last_turn_at=time.time(),
                         ),
@@ -1250,12 +1403,16 @@ class _DualModeCompletionCreate:
         self._client = client
 
     def __call__(self, **kwargs: Any) -> Any:
+        # An awaited call is deferred to ``asyncio.to_thread``, where the worker
+        # thread no longer carries the caller's name. Capture it here so
+        # ``bg-review`` isolation survives that hop on an event loop.
+        caller_thread = str(threading.current_thread().name or "")
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return self._client._create_chat_completion(**kwargs)
+            return self._client._create_chat_completion(caller_thread=caller_thread, **kwargs)
         return _AsyncCompletion(
-            lambda: self._client._create_chat_completion(**kwargs),
+            lambda: self._client._create_chat_completion(caller_thread=caller_thread, **kwargs),
             stream=bool(kwargs.get("stream", False)),
         )
 
@@ -1309,8 +1466,8 @@ class AgyClient:
         self.is_closed = False
         self._keys: set[str] = set()
 
-    def _conversation(self, messages: list[dict], *, aux_key: str = "") -> Conversation | None:
-        key = aux_key or conversation_key(messages, self.cwd)
+    def _conversation(self, messages: list[dict], *, ephemeral_key: str = "") -> Conversation | None:
+        key = ephemeral_key or conversation_key(messages, self.cwd)
         if not key:
             key = "anon:" + hashlib.sha256(
                 (self.cwd + "\0" + _key_material(messages[-1] if messages else {})).encode()
@@ -1322,7 +1479,7 @@ class AgyClient:
             config=self.config,
             command=self.command,
             args=self.args,
-            persist=not aux_key,
+            persist=not ephemeral_key,
         )
 
     def _create_chat_completion(
@@ -1335,10 +1492,11 @@ class AgyClient:
         stream: bool = False,
         timeout: float | None = None,
         reasoning_effort: str | None = None,
+        caller_thread: str = "",
         **_: Any,
     ) -> Any:
         del tool_choice, _
-        # Normalize everything before allocation so the auxiliary cleanup guard
+        # Normalize everything before allocation so the ephemeral cleanup guard
         # covers acquisition and dispatch alike.
         request_messages = list(messages or [])
         request_tools = list(tools or [])
@@ -1346,12 +1504,23 @@ class AgyClient:
         effort = str(reasoning_effort or "")
         request_timeout = _effective_timeout(timeout, self.config.turn_timeout)
         # Hermes caches auxiliary clients, so the auxiliary scope must be read
-        # at dispatch, not when the client was constructed.
-        aux_key = _auxiliary_conversation_key()
+        # at dispatch, not when the client was constructed. The automatic
+        # background review reuses the main session key on a ``bg-review``
+        # thread; it gets the same one-shot isolation so it cannot share or
+        # close the main conversation. ``caller_thread`` is the name captured
+        # before any ``asyncio.to_thread`` hop.
+        ephemeral_key = _auxiliary_conversation_key() or _background_review_conversation_key(
+            thread_name=caller_thread
+        )
         try:
-            conversation = self._conversation(request_messages, aux_key=aux_key)
+            conversation = self._conversation(request_messages, ephemeral_key=ephemeral_key)
             if conversation is None:
                 raise AcpError("agy bridge: could not derive a conversation identity")
+            if ephemeral_key.startswith(_BACKGROUND_REVIEW_KEY_PREFIX):
+                # The review prompt says "the conversation above" but a fresh
+                # native session has none of it: seed the bounded snapshot once
+                # so the review can read the session it was spawned for.
+                conversation.needs_snapshot = True
             try:
                 outcome = conversation.run(
                     messages=request_messages,
@@ -1394,17 +1563,17 @@ class AgyClient:
                 reason,
             )
         finally:
-            if aux_key:
+            if ephemeral_key:
                 # One-shot: release the bridge, native session and child now
-                # instead of leaving one of each per auxiliary call behind.
-                # Acquisition may have failed before the registry had an
+                # instead of leaving one of each per auxiliary or review call
+                # behind. Acquisition may have failed before the registry had an
                 # entry, so eviction is safe and still drops the key. The
                 # discard is a finally: a failed eviction must not leave the
                 # key in the client's cancellation set.
                 try:
-                    _REGISTRY.evict(aux_key)
+                    _REGISTRY.evict(ephemeral_key)
                 finally:
-                    self._keys.discard(aux_key)
+                    self._keys.discard(ephemeral_key)
 
     def close(self) -> None:
         self.is_closed = True

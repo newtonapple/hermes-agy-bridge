@@ -1,6 +1,6 @@
 name: agy-provider
 kind: model-provider
-version: 1.1.1
+version: 1.1.2
 description: Google Antigravity (agy) model provider for Hermes, driven through the official `agy acp` runtime
 author: David Dai
 requires_hermes: ">=0.21.6"
