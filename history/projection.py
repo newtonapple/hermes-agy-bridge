@@ -3,9 +3,10 @@
 Hermes sends the whole OpenAI-style transcript on every request, but the
 native ``agy`` session already holds that context. This module reduces the
 request to a single routing decision: the newest user turn (its text plus any
-image blocks it carries, see :func:`latest_user_turn`), the tool result that
-answers a parked bridge call, or a signal that the native session is gone and a
-bounded snapshot (:mod:`history.snapshots`) is the only context to send.
+image blocks it carries, see :func:`latest_user_turn`), the tool result (or the
+whole host ``tool_call`` batch of results) that answers a parked bridge call, or
+a signal that the native session is gone and a bounded snapshot
+(:mod:`history.snapshots`) is the only context to send.
 
 Nothing here is a transcript: image bytes are never projected as text (a
 canonical message only counts the image parts, and the newest user message is
@@ -68,6 +69,12 @@ MERGED_PRIOR_CONTEXT_HEADER = "[PRIOR CONTEXT — for reference only; not a new 
 
 #: The delimiter that separates the kept tail from the merged summary below it.
 MERGED_SUMMARY_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+
+#: Header that opens the single result a parked host ``tool_call`` batch is
+#: answered with. Hermes runs one host ``tool_call`` as several inner calls and
+#: records one ``tool`` row per result, so the parked outer call receives more
+#: than one text in one request.
+BATCH_RESULT_HEADER = "[hermes tool_call batch: {count} results]"
 
 #: Content part types that declare an image.
 IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
@@ -957,11 +964,162 @@ def _parked_ids(parked_ids: Iterable[str] | None) -> frozenset[str]:
         return frozenset()
 
 
+def _tool_row(message: Any) -> bool:
+    """True when *message* is a ``tool`` row: the only role a result may carry."""
+    return isinstance(message, dict) and _clean_str(message.get("role")).lower() == "tool"
+
+
+def _parked_call_id(message: Any, parked: frozenset[str]) -> str:
+    """The one id in an assistant row's ``tool_calls`` that names a parked call.
+
+    Compared byte-for-byte, the rule :func:`pending_tool_result` applies to a
+    result row: an id that is not exactly a parked id never routes. Two distinct
+    parked ids mean two answers in one row, so neither is a batch to resolve.
+    """
+    if not isinstance(message, dict):
+        return ""
+    if _clean_str(message.get("role")).lower() != "assistant":
+        return ""
+    calls = message.get("tool_calls")
+    if not isinstance(calls, (list, tuple)):
+        return ""
+    matched: set[str] = set()
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        call_id = call.get("id")
+        if isinstance(call_id, str) and call_id in parked:
+            matched.add(call_id)
+    return matched.pop() if len(matched) == 1 else ""
+
+
+def _inner_call_names(entry: Json) -> str:
+    """The inner tool names one assistant call entry carries, in order.
+
+    A host ``tool_call`` keeps its own name on every child it is expanded into
+    and moves each inner call into its arguments, so ``{"calls": [{"name": …}]}``
+    is the only place a result's own tool name survives.
+    """
+    function = entry.get("function")
+    function = function if isinstance(function, dict) else {}
+    arguments = function["arguments"] if "arguments" in function else entry.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, TypeError, RecursionError):
+            return ""
+    if not isinstance(arguments, dict):
+        return ""
+    calls = arguments.get("calls")
+    if not isinstance(calls, list):
+        return ""
+    names: list[str] = []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        name = _clean_str(call.get("name"))
+        if name:
+            names.append(name)
+    return ", ".join(names)
+
+
+def _inner_names_by_call(message: Any) -> dict[str, str]:
+    """Inner tool names per child call id, from the assistant row that issued them."""
+    names: dict[str, str] = {}
+    if not isinstance(message, dict):
+        return names
+    calls = message.get("tool_calls")
+    if not isinstance(calls, (list, tuple)):
+        return names
+    for entry in calls:
+        if not isinstance(entry, dict):
+            continue
+        call_id = entry.get("id")
+        if not isinstance(call_id, str) or not call_id or call_id in names:
+            continue
+        inner = _inner_call_names(entry)
+        if inner:
+            names[call_id] = inner
+    return names
+
+
+def _batch_result_label(index: int, count: int, row: Any, inner_names: dict[str, str]) -> str:
+    """One inner result's label: its position, and the call that produced it."""
+    call_id = _clean_str(row.get("tool_call_id"))
+    details: list[str] = []
+    if call_id:
+        details.append(f"id: {call_id}")
+    name = inner_names.get(call_id) or _clean_str(row.get("name"))
+    if name:
+        details.append(f"tool: {name}")
+    suffix = ", ".join(details)
+    return f"--- result {index}/{count}" + (f" ({suffix})" if suffix else "") + " ---"
+
+
+def _batch_result(rows: list[Any], assistant: Any) -> str:
+    """The one result a parked host batch is answered with.
+
+    A batch of one is its own text: that is the shape a plain, unexpanded result
+    has always had. A longer batch is a header plus one labeled block per row, in
+    order. No text is dropped, rewritten or truncated, so every inner result
+    stays whole and attributable to the call that produced it.
+    """
+    if len(rows) == 1:
+        return _content_text(rows[0].get("content"))
+    inner_names = _inner_names_by_call(assistant)
+    count = len(rows)
+    blocks = [BATCH_RESULT_HEADER.format(count=count)]
+    for index, row in enumerate(rows, start=1):
+        label = _batch_result_label(index, count, row, inner_names)
+        blocks.append(f"{label}\n{_content_text(row.get('content'))}")
+    return "\n\n".join(blocks)
+
+
+def batched_tool_result(messages: list[dict], parked_ids: Iterable[str]) -> TurnAction | None:
+    """A ``resolve_tool`` action when the request carries a whole host batch.
+
+    Hermes runs one host ``tool_call`` as several inner calls and records one
+    ``tool`` row per result, so the transcript ends with the assistant row that
+    issued the parked outer call followed by its consecutive result rows; only
+    the outer row keeps the parked id, and the inner rows are named by the ids
+    Hermes generated for the children. Without this rule the final row decides
+    the turn, the parked id looks unanswered, and the conversation is rebuilt.
+
+    The batch is the trailing run of ``tool`` rows and the assistant message it
+    answers: an assistant row whose ``tool_calls`` names a parked id directly.
+    A run followed by anything else (a newer user prompt, another assistant
+    reply) is not this call's answer and does not route.
+    """
+    parked = _parked_ids(parked_ids)
+    if not parked or not isinstance(messages, (list, tuple)) or not messages:
+        return None
+    start = len(messages) - 1
+    if not _tool_row(messages[start]):
+        return None
+    while start > 0 and _tool_row(messages[start - 1]):
+        start -= 1
+    head = start - 1
+    if head < 0:
+        return None
+    outer = _parked_call_id(messages[head], parked)
+    if not outer:
+        return None
+    rows = list(messages[start:])
+    for row in rows:
+        row_id = row.get("tool_call_id")
+        if isinstance(row_id, str) and row_id != outer and row_id in parked:
+            # Two parked calls in one run are two answers; never merge them.
+            return None
+    return TurnAction(kind="resolve_tool", call_id=outer, result=_batch_result(rows, messages[head]))
+
+
 def pending_tool_result(messages: list[dict], parked_ids: Iterable[str]) -> TurnAction | None:
     """A ``resolve_tool`` action when the *final* message answers a parked call.
 
     The id is taken verbatim from the message and compared byte-for-byte against
-    the parked ids: a result that does not name a parked call is not routed.
+    the parked ids: a result that does not name a parked call is not routed. Only
+    the final row is read; a host ``tool_call`` batch, whose earlier rows carry a
+    parked id the final row does not repeat, is :func:`batched_tool_result`'s job.
     """
     if not isinstance(messages, (list, tuple)) or not messages:
         return None
@@ -981,6 +1139,11 @@ def pending_tool_result(messages: list[dict], parked_ids: Iterable[str]) -> Turn
 
 def classify_turn(messages: list[dict], parked_ids: Iterable[str]) -> TurnAction:
     """One request, one delta-only action."""
+    # The whole batch is read before the final row, which may be the one that
+    # carries the parked id; the single-row rule must not shadow the batch.
+    batch = batched_tool_result(messages, parked_ids)
+    if batch is not None:
+        return batch
     pending = pending_tool_result(messages, parked_ids)
     if pending is not None:
         return pending
