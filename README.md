@@ -186,6 +186,21 @@ small direct set plus `hermes_tool_search`, `hermes_tool_info`,
 parks and becomes a real Hermes tool call. The next Hermes request resolves the
 parked call with the tool result.
 
+MCP and plugin tools stay deferred behind Hermes' own `tool_search`,
+`tool_describe` and `tool_call`. Those three are not direct tools and their
+schemas never enter `tools/list`; they are ordinary catalog entries, so the
+same pair reaches them. For a Notion or Atlassian tool that the direct search
+cannot see, call `hermes_tool_call` with
+`{"name": "tool_search", "arguments_json": "{\"queries\": [\"notion pages\"]}"}`,
+then `tool_describe` only if a schema is needed, then `tool_call` with
+`{"calls": [{"name": "...", "arguments": {...}}]}`. Hermes executes those
+tools; the bridge only parks and returns them. An empty `hermes_tool_search`
+result includes that exact shape, so a missing direct match does not mean the
+capability is unavailable. This is the same proxy rule as the Pi bridge's
+`bridge_tool_info` / `bridge_call_tool` pair, which keeps Pi's builtin MCP and
+`tool_search` tools (`PI_BUILTIN_MCP_PATHS`) behind the pair instead of
+declaring them eagerly.
+
 A tool that is still running after `bridge_escalate_after` seconds (120 by
 default) answers `STILL RUNNING` with a call id instead of failing. Most tool
 calls finish inside that window, so they keep the direct path with no extra

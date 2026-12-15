@@ -51,6 +51,15 @@ TOOLS = [
     _tool("alpha_tool"),
 ]
 
+#: Hermes' own deferred-tool bridge, as it arrives in the OpenAI tools array.
+HOST_DISCOVERY = [
+    _tool("tool_search", "Search additional tools that are loaded on demand"),
+    _tool("tool_describe", "Load the full JSON schemas for tools returned by tool_search"),
+    _tool("tool_call", "Invoke deferred tools: calls is an array of {name, arguments}"),
+]
+#: A tool Hermes only knows behind the deferral bridge: never in the catalog.
+DEFERRED_MCP = "connectors__notion__search_pages"
+
 
 class ParseTest(unittest.TestCase):
     def test_malformed_entries_are_skipped(self) -> None:
@@ -121,6 +130,28 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((catalog.all_names, catalog.direct_names), ((), ()))
         self.assertEqual(len(catalog.mcp_tools()), len(META_TOOL_NAMES) + 1)
         self.assertIn(POLL_TOOL, [entry["name"] for entry in catalog.mcp_tools()])
+
+
+class DeferredProxyTest(unittest.TestCase):
+    """Hermes' discovery tools ride the meta pair; MCP tools stay behind it."""
+
+    def test_host_discovery_tools_are_deferred_but_searchable_and_callable(self) -> None:
+        catalog = Catalog(TOOLS + HOST_DISCOVERY, direct_names=DEFAULT_DIRECT_TOOLS)
+        self.assertEqual(catalog.direct_names, ("render_widget", "web_search"))
+        listed = {entry["name"] for entry in catalog.mcp_tools()}
+        for name in ("tool_search", "tool_describe", "tool_call"):
+            self.assertNotIn(name, listed, "the host tools must not be eager")
+            self.assertIn(name, catalog.all_names)
+            self.assertIn(name, [row["name"] for row in catalog.search(name)])
+            self.assertEqual(catalog.info([name])[0]["name"], name)
+            meta = catalog.parse_meta_call(META_CALL, {"name": name, "arguments_json": "{}"})
+            self.assertEqual(meta, MetaCall(name, {}))
+
+    def test_a_deferred_mcp_tool_is_not_in_the_catalog(self) -> None:
+        catalog = Catalog(TOOLS + HOST_DISCOVERY, direct_names=DEFAULT_DIRECT_TOOLS)
+        self.assertNotIn(DEFERRED_MCP, catalog.all_names)
+        self.assertIsNone(catalog.resolve(DEFERRED_MCP))
+        self.assertEqual(catalog.search("notion pages"), [])
 
 
 class DirectSetTest(unittest.TestCase):
@@ -267,6 +298,36 @@ class SearchTest(unittest.TestCase):
 
     def test_meta_tools_are_not_searchable(self) -> None:
         self.assertEqual(Catalog(TOOLS).search("hermes_tool"), [])
+
+    def test_no_match_text_keeps_the_rows_and_adds_the_proxy_hint(self) -> None:
+        catalog = Catalog(TOOLS + HOST_DISCOVERY)
+        text = catalog.search_result_text("notion pages")
+        first, separator, hint = text.partition("\n\n")
+        self.assertEqual(separator, "\n\n")
+        self.assertEqual(json.loads(first), [])
+        self.assertIn('"name": "tool_search"', hint)
+        self.assertIn('"arguments_json": "{\\"queries\\": [\\"notion pages\\"]}"', hint)
+        self.assertIn("hermes_tool_call", hint)
+        self.assertIn("tool_describe", hint)
+        self.assertIn("tool_call", hint)
+        self.assertIn("not conclude", hint)
+        # The hinted call is one the same catalog accepts.
+        meta = catalog.parse_meta_call(
+            META_CALL,
+            {"name": "tool_search", "arguments_json": json.dumps({"queries": ["notion pages"]})},
+        )
+        self.assertEqual(meta.target, "tool_search")
+        self.assertEqual(meta.arguments, {"queries": ["notion pages"]})
+
+    def test_no_match_text_without_the_proxy_is_plain_json(self) -> None:
+        # No tool_search in the catalog means the hinted call would be rejected
+        # as an unknown Hermes tool, so the answer stays a plain empty list.
+        self.assertEqual(Catalog(TOOLS).search_result_text("notion pages"), "[]")
+        self.assertEqual(Catalog([]).search_result_text(""), "[]")
+
+    def test_matching_search_text_is_plain_json_rows(self) -> None:
+        catalog = Catalog(TOOLS)
+        self.assertEqual(json.loads(catalog.search_result_text("web")), catalog.search("web"))
 
 
 class InfoTest(unittest.TestCase):

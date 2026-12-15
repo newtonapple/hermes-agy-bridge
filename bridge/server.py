@@ -298,9 +298,12 @@ class BridgeServer:
         except ValueError as exc:
             return text_result(str(exc), is_error=True)
         if meta.target == META_SEARCH:
-            rows = catalog.search(str(meta.arguments.get("query") or ""), meta.arguments.get("limit"))
-        else:
-            rows = catalog.info(list(meta.arguments.get("names") or ()))
+            return text_result(
+                catalog.search_result_text(
+                    str(meta.arguments.get("query") or ""), meta.arguments.get("limit")
+                )
+            )
+        rows = catalog.info(list(meta.arguments.get("names") or ()))
         return text_result(json.dumps(rows, ensure_ascii=False))
 
     def _park_and_wait(self, tool_name: str, arguments: dict) -> dict:

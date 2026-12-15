@@ -105,6 +105,19 @@ bridge-owned poll tool:
 - `bridge_poll_result` fetches the result of a call that answered STILL
   RUNNING. It is answered by the bridge itself and is hidden from Hermes tools.
 
+Hermes' own `tool_search`, `tool_describe` and `tool_call` are deferred catalog
+entries, never direct tools: their schemas do not appear in `tools/list` and
+`hermes_tool_info` is the only way to inspect them. For MCP and plugin tools
+that the direct catalog never sees, agy runs Hermes' discovery tools through
+the meta pair: `hermes_tool_call` with `{"name": "tool_search",
+"arguments_json": "{\"queries\": [...]}"}`, then `tool_describe` for a schema,
+then `tool_call` with `{"calls": [{"name": ..., "arguments": {...}}]}`.
+Hermes executes all three; the bridge only parks and returns them. An empty
+`hermes_tool_search` result carries the same call shape so a no-match answer
+does not read as "capability unavailable". This mirrors the Pi bridge's
+`bridge_tool_info` / `bridge_call_tool` proxy for Pi's builtin MCP and
+`tool_search` tools (`PI_BUILTIN_MCP_PATHS`).
+
 An MCP `tools/call` parks a call with a random id and waits
 `bridge_escalate_after` (120 seconds by default, under the 150-second park
 budget and below agy's ~180-second MCP wall). If Hermes settles it inside that

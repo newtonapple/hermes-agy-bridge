@@ -63,6 +63,18 @@ def _catalog(**kwargs) -> Catalog:
     return Catalog(tools, direct_names=DIRECT, **kwargs)
 
 
+def _catalog_with_host_discovery() -> Catalog:
+    """A catalog where Hermes' deferral is active, so `tool_search` is callable."""
+    tools = [
+        *[_tool(name) for name in DIRECT],
+        _tool("read_file", "Read a file"),
+        _tool("tool_search", "Search additional tools that are loaded on demand"),
+        _tool("tool_describe", "Load the full JSON schemas for tools returned by tool_search"),
+        _tool("tool_call", "Invoke deferred tools: calls is an array of {name, arguments}"),
+    ]
+    return Catalog(tools, direct_names=DIRECT)
+
+
 def _post(
     url: str,
     token: str | None,
@@ -1024,6 +1036,144 @@ class ToolRoundTripTest(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertTrue(response["result"]["isError"])
             self.assertIn("ghost", _text(response["result"]))
+            self.assertEqual(self.calls.pending(), [])
+        finally:
+            self.server.close()
+
+    def test_search_no_match_hints_at_the_deferred_proxy(self) -> None:
+        try:
+            self.server.set_catalog(_catalog_with_host_discovery())
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": META_SEARCH, "arguments": {"query": "notion pages"}}},
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(response["result"]["isError"])
+            text = _text(response["result"])
+            rows_text, separator, hint = text.partition("\n\n")
+            self.assertEqual(separator, "\n\n")
+            self.assertEqual(json.loads(rows_text), [])
+            self.assertIn('"name": "tool_search"', hint)
+            self.assertIn('"arguments_json": "{\\"queries\\": [\\"notion pages\\"]}"', hint)
+            self.assertIn("hermes_tool_call", hint)
+            self.assertIn("tool_describe", hint)
+            self.assertIn("tool_call", hint)
+            self.assertEqual(self.calls.pending(), [])
+
+            # Without tool_search in the catalog the hint would name a call the
+            # bridge rejects, so the answer stays a plain empty list.
+            self.server.set_catalog(_catalog())
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": META_SEARCH, "arguments": {"query": "notion pages"}}},
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(response["result"]["isError"])
+            self.assertEqual(_text(response["result"]), "[]")
+            self.assertEqual(self.calls.pending(), [])
+        finally:
+            self.server.close()
+
+    def test_deferred_mcp_tools_flow_through_the_host_pair(self) -> None:
+        deferred = "connectors__notion__search_pages"
+        host_tools = [
+            _tool("tool_search", "Search additional tools that are loaded on demand"),
+            _tool("tool_describe", "Load the full JSON schemas for tools returned by tool_search"),
+            _tool("tool_call", "Invoke deferred tools: calls is an array of {name, arguments}"),
+        ]
+        tools = [_tool(name) for name in DIRECT] + [_tool("read_file", "Read a file")] + host_tools
+        try:
+            self.server.set_catalog(Catalog(tools, direct_names=DIRECT))
+            status, reply = _rpc(self.url, self.token, {"method": "tools/list", "params": {}})
+            listed = [entry["name"] for entry in reply["result"]["tools"]]
+            self.assertEqual(listed, [*DIRECT, META_SEARCH, META_INFO, META_CALL, POLL_TOOL])
+            for name in ("tool_search", "tool_describe", "tool_call", deferred):
+                self.assertNotIn(name, listed, "deferred tools must stay out of tools/list")
+
+            # The host discovery tools are ordinary deferred catalog entries:
+            # searchable by name and inspectable for their schema.
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": META_SEARCH, "arguments": {"query": "tool_search"}}},
+            )
+            self.assertIn(
+                "tool_search", [row["name"] for row in json.loads(_text(response["result"]))]
+            )
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": META_INFO, "arguments": {"names": ["tool_search"]}}},
+            )
+            self.assertEqual(json.loads(_text(response["result"]))[0]["name"], "tool_search")
+
+            # The deferred MCP tool is not in that catalog: a direct search
+            # cannot find it, and the empty result names the proxy path.
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": META_SEARCH, "arguments": {"query": "notion"}}},
+            )
+            searched = _text(response["result"])
+            self.assertEqual(json.loads(searched.partition("\n\n")[0]), [])
+            self.assertIn("hermes_tool_call", searched)
+
+            # Host tool_search through the pair returns the deferred name.
+            thread, box = self.call_async(
+                {
+                    "method": "tools/call",
+                    "params": {
+                        "name": META_CALL,
+                        "arguments": {
+                            "name": "tool_search",
+                            "arguments_json": '{"queries": ["notion pages"]}',
+                        },
+                    },
+                }
+            )
+            call = self.await_parked()[0]
+            self.assertEqual(call.tool_name, "tool_search")
+            self.assertEqual(call.arguments, {"queries": ["notion pages"]})
+            self.calls.resolve(call.call_id, _mcp(json.dumps({"tools": [{"name": deferred}]})))
+            thread.join(timeout=10)
+            self.assertIn(deferred, _text(box["response"]["result"]))
+
+            # Host tool_describe through the pair returns the schema.
+            thread, box = self.call_async(
+                {
+                    "method": "tools/call",
+                    "params": {
+                        "name": META_CALL,
+                        "arguments": {"name": "tool_describe", "arguments_json": json.dumps({"names": [deferred]})},
+                    },
+                }
+            )
+            call = self.await_parked()[0]
+            self.assertEqual(call.tool_name, "tool_describe")
+            self.assertEqual(call.arguments, {"names": [deferred]})
+            self.calls.resolve(call.call_id, _mcp('{"tools": {"%s": {"parameters": {}}}}' % deferred))
+            thread.join(timeout=10)
+            self.assertIn("parameters", _text(box["response"]["result"]))
+
+            # Host tool_call through the pair executes the exact deferred tool.
+            calls = {"calls": [{"name": deferred, "arguments": {"query": "roadmap"}}]}
+            thread, box = self.call_async(
+                {
+                    "method": "tools/call",
+                    "params": {
+                        "name": META_CALL,
+                        "arguments": {"name": "tool_call", "arguments_json": json.dumps(calls)},
+                    },
+                }
+            )
+            call = self.await_parked()[0]
+            self.assertEqual(call.tool_name, "tool_call")
+            self.assertEqual(call.arguments, calls)
+            self.calls.resolve(call.call_id, _mcp("two pages"))
+            thread.join(timeout=10)
+            self.assertEqual(_text(box["response"]["result"]), "two pages")
             self.assertEqual(self.calls.pending(), [])
         finally:
             self.server.close()

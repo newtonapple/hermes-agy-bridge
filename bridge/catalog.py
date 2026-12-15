@@ -289,6 +289,34 @@ class Catalog:
                 break
         return rows
 
+    def search_result_text(self, query: str, limit: int = SEARCH_LIMIT_DEFAULT) -> str:
+        """The ``hermes_tool_search`` MCP text: JSON rows, or a deferred-proxy hint.
+
+        An empty result only means the *direct* catalog has no match. Hermes'
+        MCP/plugin tools are deferred behind its own ``tool_search``, so the
+        hint spells out the exact ``hermes_tool_call`` shape instead of letting
+        the model conclude the capability is unavailable or fall back to a
+        browser tool. The hint only appears when ``tool_search`` is exposed:
+        without it, ``parse_meta_call`` would reject the very call the hint
+        describes.
+        """
+        rows = self.search(query, limit)
+        text = json.dumps(rows, ensure_ascii=False)
+        if rows or self.resolve("tool_search") is None:
+            return text
+        needle = str(query or "").strip()
+        call = {
+            "name": "tool_search",
+            "arguments_json": json.dumps({"queries": [needle or "<keywords>"]}, ensure_ascii=False),
+        }
+        subject = f" for {json.dumps(needle, ensure_ascii=False)}" if needle else ""
+        return (
+            f"{text}\n\nNo direct match{subject} in the exposed Hermes tools. "
+            f"Deferred/MCP tools are still reachable by running {json.dumps(call, ensure_ascii=False)} "
+            "through hermes_tool_call, then tool_describe/tool_call the same way. Do not conclude "
+            "the capability is unavailable or fall back to a browser."
+        )
+
     def info(self, names: list[str]) -> list[dict]:
         """Full MCP rows for *names*; unknown names are skipped, max 20 rows."""
         rows: list[dict] = []

@@ -60,6 +60,43 @@ def _image_message(text: str = "what colour", url: str = DATA_URL) -> dict:
     return {"role": "user", "content": content}
 
 
+class InternalHiddenTest(unittest.TestCase):
+    """Only bridge-owned names are hidden; Hermes' discovery tools are proxied."""
+
+    def test_host_discovery_tools_are_visible_and_bridge_names_stay_hidden(self) -> None:
+        from agy_bridge_plugin.bridge.catalog import Catalog
+        from agy_bridge_plugin.client import _INTERNAL_HIDDEN
+        from agy_bridge_plugin.config import DEFAULT_DIRECT_TOOLS
+
+        for name in ("tool_search", "tool_describe", "tool_call"):
+            self.assertNotIn(name, _INTERNAL_HIDDEN)
+        for name in (
+            "hermes_tool_search",
+            "hermes_tool_info",
+            "hermes_tool_call",
+            "bridge_poll_result",
+            "agy_doctor",
+        ):
+            self.assertIn(name, _INTERNAL_HIDDEN)
+
+        tools = [
+            _tool(name)
+            for name in (
+                "tool_search",
+                "tool_describe",
+                "tool_call",
+                "hermes_tool_search",
+                "bridge_poll_result",
+                "render_widget",
+            )
+        ]
+        catalog = Catalog(tools, direct_names=DEFAULT_DIRECT_TOOLS, hidden=_INTERNAL_HIDDEN)
+        self.assertEqual(catalog.direct_names, ("render_widget",))
+        self.assertEqual(
+            catalog.all_names, ("render_widget", "tool_call", "tool_describe", "tool_search")
+        )
+
+
 @unittest.skipUnless(_lane_modules_present(), "lane modules not merged yet")
 class ClientRoundTripTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -113,6 +150,75 @@ class ClientRoundTripTest(unittest.TestCase):
         self.assertIn("STILL RUNNING", text)
         self.assertIn("bridge_poll_result", text)
         self.assertIn("Do not end the turn", text)
+
+    def test_bridge_prompt_proxies_deferred_tools_through_the_pair(self) -> None:
+        from agy_bridge_plugin.client import _BRIDGE_INSTRUCTIONS
+
+        text = _BRIDGE_INSTRUCTIONS.format(direct="render_widget")
+        self.assertIn('"name": "tool_search"', text)
+        self.assertIn('\\"queries\\"', text)
+        self.assertIn("tool_describe", text)
+        self.assertIn('"calls"', text)
+        self.assertIn("no match", text)
+        self.assertIn("never request", text)
+        self.assertNotIn("Do not call Hermes'", text)
+
+    def test_deferred_host_tool_search_flows_through_the_pair(self) -> None:
+        os.environ["FAKE_AGY_MCP_TOOL"] = "hermes_tool_call"
+        os.environ["FAKE_AGY_MCP_ARGS_JSON"] = json.dumps(
+            {
+                "name": "tool_search",
+                "arguments_json": json.dumps({"queries": ["notion pages"]}),
+            }
+        )
+        os.environ["FAKE_AGY_ECHO_PROMPT"] = "1"
+        try:
+            client = self._client()
+            tools = [
+                _tool("render_widget"),
+                _tool("tool_search"),
+                _tool("tool_describe"),
+                _tool("tool_call"),
+            ]
+            messages = [{"role": "user", "content": "CALL_TOOL now"}]
+            first = client.chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, tools=tools, stream=False
+            )
+            self.assertEqual(first.choices[0].finish_reason, "tool_calls")
+            call = first.choices[0].message.tool_calls[0]
+            self.assertEqual(call.function.name, "tool_search")
+            self.assertEqual(json.loads(call.function.arguments), {"queries": ["notion pages"]})
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": call.id,
+                            "type": "function",
+                            "function": {"name": call.function.name, "arguments": call.function.arguments},
+                        }
+                    ],
+                }
+            )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "name": "tool_search",
+                    "content": "connectors__notion__search_pages",
+                }
+            )
+            second = client.chat.completions.create(
+                model="gemini-3.8-flash-low", messages=messages, tools=tools, stream=False
+            )
+            self.assertEqual(second.choices[0].finish_reason, "stop")
+            self.assertIn("connectors__notion__search_pages", second.choices[0].message.content)
+        finally:
+            os.environ.pop("FAKE_AGY_ECHO_PROMPT", None)
+            os.environ["FAKE_AGY_MCP_TOOL"] = "render_widget"
+            os.environ["FAKE_AGY_MCP_ARGS_JSON"] = json.dumps({"source": 'root = Text("x")'})
 
     def test_a_slow_tool_gets_a_poll_handshake_and_keeps_one_turn(self) -> None:
         """A >escalate-window tool is polled, not timed out and retried.

@@ -63,23 +63,26 @@ PLACEHOLDER_MODEL = "gemini-4-neon-medium"
 MAX_PROMPT_BYTES = 180_000
 MCP_SERVER_NAME = "hermes"
 _META_TOOLS = ("hermes_tool_search", "hermes_tool_info", "hermes_tool_call")
+# Hermes' own `tool_search`/`tool_describe`/`tool_call` are deliberately not
+# hidden: they are deferred host tools that agy reaches through the meta pair,
+# the same proxy rule as the Pi bridge's bridge_tool_info/bridge_call_tool.
 _INTERNAL_HIDDEN = frozenset(_META_TOOLS) | {
     POLL_TOOL,
     "agy_doctor",
-    # Hermes' own tool-discovery meta-tools. Exposing them to agy causes
-    # circular bridge round trips; agy uses hermes_tool_search/info instead.
-    "tool_call",
-    "tool_search",
-    "tool_describe",
 }
 
 _BRIDGE_INSTRUCTIONS = """\
 You are the active model behind Hermes. Hermes tools are exposed through the MCP server "hermes":
 - Direct MCP tools on server "hermes" (call them with `call_mcp_tool`: ServerName "hermes",
   ToolName the exact name below): {direct}
-- Any other Hermes tool: `hermes_tool_search` to find it, `hermes_tool_info` for its schema, then
-  `hermes_tool_call` with {{"name": ..., "arguments_json": "{{...}}"}}. Do not call Hermes'
-  internal `tool_search`/`tool_describe`/`tool_call` tools.
+- Any other visible Hermes tool: `hermes_tool_search` to find it, `hermes_tool_info` for its schema,
+  then `hermes_tool_call` with {{"name": ..., "arguments_json": "{{...}}"}}.
+- Deferred/MCP tools never appear in your tool list. Run Hermes' own discovery tools through the same
+  pair: `hermes_tool_call` with {{"name": "tool_search", "arguments_json": "{{\\"queries\\": [\\"...\\"]}}"}},
+  then `tool_describe` ({{"names": ["..."]}}) only when you need the schema, then `tool_call` with
+  {{"calls": [{{"name": "<exact tool>", "arguments": {{...}}}}]}}. Hermes executes those calls. Never
+  conclude a capability is unavailable because `hermes_tool_search` returned no match, and never request
+  every MCP schema up front.
 - If any tool answers `STILL RUNNING`, immediately call `call_mcp_tool` with ServerName "hermes",
   ToolName "bridge_poll_result", and arguments {{"callId": "<the callId>"}}. Keep polling after each
   STILL RUNNING answer until the real result arrives. Do not end the turn while a call is still

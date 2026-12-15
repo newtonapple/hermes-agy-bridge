@@ -16,6 +16,31 @@ architecture to Hermes.
 | Native tools | Treat them as normal events. A policy decides read, edit and shell. |
 | Model catalog | Read it live from `agy`. |
 
+## Deferred and MCP tools
+
+Both bridges keep the direct tool list small. The Pi bridge never declares an
+extension tool's schema eagerly: `bridge_tool_info` lists and describes the
+proxied set, and `bridge_call_tool` invokes one. Pi 1.x builtin MCP and
+`tool-search` tools are not core builtins, so `PI_BUILTIN_MCP_PATHS` routes
+them through that same pair (`src/bridge-catalog.ts`, `extensions/index.ts`).
+
+Hermes adds one more deferral layer: its MCP and plugin tools live behind
+Hermes' `tool_search` / `tool_describe` / `tool_call`. This plugin applies the
+same proxy rule rather than exposing them directly. The three host tools are
+ordinary deferred catalog entries, not direct tools: their schemas stay out of
+`tools/list`, and `hermes_tool_info` is the only way to inspect them. agy runs
+`tool_search`, `tool_describe` and `tool_call` through
+`hermes_tool_search` / `hermes_tool_info` / `hermes_tool_call`; Hermes executes
+them, and the bridge only parks and returns each call. A no-match
+`hermes_tool_search` answer carries the exact `hermes_tool_call` shape, so an
+empty direct catalog does not read as an unavailable capability and does not
+push the model to a browser.
+
+The engines differ underneath: Pi's `tool_search` call runs pi-side and
+activates the deferred MCP tools before the next tool call, while Hermes keeps
+deferred tools behind `tool_call` and dispatches them inside its own tool loop.
+Neither bridge declares MCP schemas up front.
+
 ## Context window
 
 The Pi bridge sets `contextWindow: 1_000_000` on every model in `models.ts`.
