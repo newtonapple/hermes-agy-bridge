@@ -118,6 +118,7 @@ Create `config.json` next to the plugin. Every field is optional.
   "max_snapshot_bytes": 65536,
   "telemetry": true,
   "turn_timeout": 900,
+  "stall_timeout": 420,
   "bridge_park_timeout": 150,
   "bridge_escalate_after": 120,
   "bridge_poll_timeout": 110
@@ -135,6 +136,7 @@ Environment overrides:
 | `AGY_MAX_SNAPSHOT_BYTES` | `max_snapshot_bytes` |
 | `AGY_TELEMETRY` | `telemetry` |
 | `AGY_TURN_TIMEOUT` | `turn_timeout` |
+| `AGY_STALL_TIMEOUT` | `stall_timeout` |
 | `AGY_BRIDGE_PARK_TIMEOUT` | `bridge_park_timeout` |
 | `AGY_BRIDGE_ESCALATE_AFTER` | `bridge_escalate_after` |
 | `AGY_BRIDGE_POLL_TIMEOUT` | `bridge_poll_timeout` |
@@ -205,6 +207,12 @@ Direct tools are advertised with `_meta.antigravity/alwaysLoad` so their
 schemas stay eager; argument aliases such as `path` for `file_path` are
 normalized when unambiguous, and missing required arguments return an error
 with the tool signature instead of parking a doomed call.
+
+A turn that stops producing any ACP update for `stall_timeout` seconds (420
+by default, 0 disables) is cancelled and fails with a timeout so Hermes can
+retry or switch models instead of hanging on an upstream stream stall. A turn
+with a native tool still running is not treated as stalled. A cancelled turn
+never masquerades as a normal reply.
 
 A tool that is still running after `bridge_escalate_after` seconds (120 by
 default) answers `STILL RUNNING` with a call id instead of failing. Most tool

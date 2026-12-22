@@ -85,6 +85,10 @@ class AgyConfig:
     telemetry: bool = True
     # Prompt budget for one ACP turn.
     turn_timeout: float = 900.0
+    # Seconds without an ACP update before the bridge cancels a silent turn
+    # (0 disables the watchdog). A turn with a native tool still running is
+    # not treated as stalled.
+    stall_timeout: float = 420.0
     # Maximum initial wait for a tools/call, retained for config compatibility.
     # The early-ack window is bridge_escalate_after; this caps it so no HTTP
     # request is held longer than the configured park budget.
@@ -148,6 +152,7 @@ def load_config() -> AgyConfig:
         "idle_ttl": "AGY_IDLE_TTL",
         "max_snapshot_bytes": "AGY_MAX_SNAPSHOT_BYTES",
         "turn_timeout": "AGY_TURN_TIMEOUT",
+        "stall_timeout": "AGY_STALL_TIMEOUT",
         "bridge_park_timeout": "AGY_BRIDGE_PARK_TIMEOUT",
         "bridge_escalate_after": "AGY_BRIDGE_ESCALATE_AFTER",
         "bridge_poll_timeout": "AGY_BRIDGE_POLL_TIMEOUT",

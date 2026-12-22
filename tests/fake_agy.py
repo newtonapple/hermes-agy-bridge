@@ -96,8 +96,19 @@ class Server:
         config[2]["currentValue"] = self.mode
         return config
 
+    def _log_method(self, method: object) -> None:
+        path = os.environ.get("FAKE_AGY_METHOD_LOG", "")
+        if not path:
+            return
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(f"{method}\n")
+        except OSError:
+            pass
+
     def handle(self, message: dict) -> None:
         method = message.get("method")
+        self._log_method(method)
         request_id = message.get("id")
         params = message.get("params") or {}
         if method == "initialize":
@@ -161,6 +172,8 @@ class Server:
             self.pending_prompt = str(request_id)
             threading.Thread(target=self.run_turn, args=(request_id, params), daemon=True).start()
         elif method == "session/cancel":
+            if os.environ.get("FAKE_AGY_IGNORE_CANCEL") == "1":
+                return
             if self.pending_prompt:
                 self.cancelled.add(self.pending_prompt)
             self.pending_prompt = None
@@ -253,7 +266,19 @@ class Server:
                     "size": 1_048_576,
                 },
             )
-        payload = {"stopReason": "end_turn"}
+        native_output = os.environ.get("FAKE_AGY_NATIVE_OUTPUT", "")
+        if native_output:
+            update(
+                self.session_id,
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "native-out",
+                    "name": "run_command",
+                    "status": "failed",
+                    "output": native_output,
+                },
+            )
+        payload = {"stopReason": os.environ.get("FAKE_AGY_STOP_REASON") or "end_turn"}
         if os.environ.get("FAKE_AGY_NO_RESULT_USAGE") != "1":
             payload["usage"] = {"inputTokens": 10, "outputTokens": len(text), "cachedReadTokens": 0}
         result(request_id, payload)

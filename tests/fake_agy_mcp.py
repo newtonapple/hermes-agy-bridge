@@ -84,6 +84,7 @@ class McpServer(Server):
             )
             return
         if method == "session/prompt":
+            self.pending_prompt = str(message.get("id"))
             threading.Thread(target=self.run_mcp_turn, args=(message.get("id"), params), daemon=True).start()
             return
         super().handle(message)
@@ -146,6 +147,18 @@ class McpServer(Server):
         if "CALL_TOOL" not in text:
             super().run_turn(request_id, params)
             return
+        native_span = os.environ.get("FAKE_AGY_NATIVE_TOOL_IN_PROGRESS") == "1"
+        if native_span:
+            update(
+                self.session_id,
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "native-span",
+                    "name": "run_command",
+                    "status": "in_progress",
+                    "args": {},
+                },
+            )
         used = os.environ.get("FAKE_AGY_USAGE_USED", "").strip()
         if used:
             update(self.session_id, {"sessionUpdate": "usage_update", "used": int(used), "size": 1_048_576})
@@ -168,6 +181,20 @@ class McpServer(Server):
             content = answer.get("content") or []
             echoed = "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
             echoed = self._poll_until_settled(echoed)
+            delay = float(os.environ.get("FAKE_AGY_MCP_DELAY", "0") or 0)
+            if delay > 0:
+                time.sleep(delay)
+            if native_span:
+                update(
+                    self.session_id,
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "native-span",
+                        "name": "run_command",
+                        "status": "completed",
+                        "output": "",
+                    },
+                )
             update(self.session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": echoed}})
             usage = (
                 {"inputTokens": 0, "outputTokens": 0, "cachedReadTokens": 0}

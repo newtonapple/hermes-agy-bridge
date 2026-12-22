@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 
@@ -125,6 +126,16 @@ class ClientRoundTripTest(unittest.TestCase):
             "AGY_BRIDGE_POLL_TIMEOUT",
             "FAKE_AGY_MCP_POLL",
             "FAKE_AGY_POLL_MARKER",
+            "AGY_STALL_TIMEOUT",
+            "FAKE_AGY_DELAY",
+            "FAKE_AGY_CHUNKS",
+            "FAKE_AGY_TEXT",
+            "HERMES_SESSION_KEY",
+            "FAKE_AGY_IGNORE_CANCEL",
+            "FAKE_AGY_STOP_REASON",
+            "FAKE_AGY_NATIVE_OUTPUT",
+            "FAKE_AGY_NATIVE_TOOL_IN_PROGRESS",
+            "FAKE_AGY_MCP_DELAY",
         ):
             os.environ.pop(name, None)
 
@@ -641,6 +652,315 @@ class ClientRoundTripTest(unittest.TestCase):
         self.assertEqual(usage.total_tokens, 30)
         self.assertEqual(usage.initial_prompt_tokens, 1214)
         self.assertEqual(usage.initial_cached_tokens, 0)
+
+    def test_cancel_mid_turn_raises_and_next_model_turn_succeeds(self) -> None:
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+        from agy_bridge_plugin.client import _REGISTRY
+
+        os.environ["HERMES_SESSION_KEY"] = "cancel-switch-session"
+        os.environ["FAKE_AGY_TEXT"] = "x" * 200
+        os.environ["FAKE_AGY_CHUNKS"] = "20"
+        os.environ["FAKE_AGY_DELAY"] = "0.2"
+        try:
+            client = self._client()
+            result: dict = {}
+
+            def run_slow() -> None:
+                try:
+                    result["response"] = client.chat.completions.create(
+                        model="gemini-4-neon",
+                        reasoning_effort="high",
+                        messages=[{"role": "user", "content": "slow turn"}],
+                        stream=False,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    result["error"] = exc
+
+            thread = threading.Thread(target=run_slow, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                conversations = _REGISTRY.snapshot()
+                if conversations and conversations[0].prompt is not None:
+                    break
+                time.sleep(0.02)
+            old = _REGISTRY.snapshot()
+            self.assertTrue(old, "slow turn never started")
+            client.cancel()
+            thread.join(timeout=10.0)
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn("response", result)
+            self.assertIsInstance(result.get("error"), AcpTimeout)
+
+            for name in ("FAKE_AGY_DELAY", "FAKE_AGY_CHUNKS", "FAKE_AGY_TEXT"):
+                os.environ.pop(name, None)
+            switched = client.chat.completions.create(
+                model="gemini-3.8-flash",
+                reasoning_effort="high",
+                messages=[{"role": "user", "content": "after cancel"}],
+                stream=False,
+            )
+            self.assertEqual(switched.choices[0].finish_reason, "stop")
+            self.assertTrue(switched.choices[0].message.content)
+            replacement = _REGISTRY.snapshot()
+            self.assertEqual(len(replacement), 1)
+            self.assertIsNot(replacement[0], old[0])
+            self.assertEqual(replacement[0].current_model, "gemini-3.8-flash-high")
+            self.assertEqual(replacement[0].current_level, "high")
+            replacement[0].session.set_config("mode", "default")
+            self.assertEqual(
+                (
+                    replacement[0].session.config_value("model"),
+                    replacement[0].session.config_value("thought_level"),
+                ),
+                ("gemini-3.8-flash", "high"),
+            )
+        finally:
+            for name in ("FAKE_AGY_DELAY", "FAKE_AGY_CHUNKS", "FAKE_AGY_TEXT", "HERMES_SESSION_KEY"):
+                os.environ.pop(name, None)
+
+    def test_cancel_does_not_wait_for_an_unresponsive_prompt(self) -> None:
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+        from agy_bridge_plugin.client import _REGISTRY
+
+        os.environ["FAKE_AGY_IGNORE_CANCEL"] = "1"
+        os.environ["FAKE_AGY_TEXT"] = "z" * 200
+        os.environ["FAKE_AGY_CHUNKS"] = "20"
+        os.environ["FAKE_AGY_DELAY"] = "2.0"
+        try:
+            client = self._client()
+            result: dict = {}
+
+            def run_slow() -> None:
+                try:
+                    result["response"] = client.chat.completions.create(
+                        model="gemini-4-neon",
+                        messages=[{"role": "user", "content": "unresponsive turn"}],
+                        stream=False,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    result["error"] = exc
+
+            thread = threading.Thread(target=run_slow, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                conversations = _REGISTRY.snapshot()
+                if conversations and conversations[0].prompt is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(_REGISTRY.snapshot())
+            started = time.monotonic()
+            client.cancel()
+            thread.join(timeout=5.0)
+            elapsed = time.monotonic() - started
+            self.assertFalse(thread.is_alive())
+            self.assertIsInstance(result.get("error"), AcpTimeout)
+            self.assertLess(elapsed, 1.5, f"cancel waited {elapsed:.2f}s for the upstream")
+        finally:
+            for name in ("FAKE_AGY_IGNORE_CANCEL", "FAKE_AGY_TEXT", "FAKE_AGY_CHUNKS", "FAKE_AGY_DELAY"):
+                os.environ.pop(name, None)
+
+    def test_cancel_then_immediate_same_key_model_switch_succeeds(self) -> None:
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+        from agy_bridge_plugin.client import _REGISTRY
+
+        os.environ["HERMES_SESSION_KEY"] = "same-key-switch"
+        os.environ["FAKE_AGY_TEXT"] = "s" * 200
+        os.environ["FAKE_AGY_CHUNKS"] = "20"
+        os.environ["FAKE_AGY_DELAY"] = "0.2"
+        os.environ["FAKE_AGY_IGNORE_CANCEL"] = "1"
+        try:
+            client = self._client()
+            first: dict = {}
+
+            def slow_first() -> None:
+                try:
+                    first["response"] = client.chat.completions.create(
+                        model="gemini-4-neon",
+                        messages=[{"role": "user", "content": "first slow"}],
+                        stream=False,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    first["error"] = exc
+
+            thread = threading.Thread(target=slow_first, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                conversations = _REGISTRY.snapshot()
+                if conversations and conversations[0].prompt is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(_REGISTRY.snapshot())
+            client.cancel()
+            # Start the replacement immediately, without joining the cancelled
+            # worker first, and make the new child fast.
+            for name in (
+                "FAKE_AGY_TEXT",
+                "FAKE_AGY_CHUNKS",
+                "FAKE_AGY_DELAY",
+                "FAKE_AGY_IGNORE_CANCEL",
+            ):
+                os.environ.pop(name, None)
+            second = client.chat.completions.create(
+                model="gemini-3.8-flash",
+                reasoning_effort="high",
+                messages=[{"role": "user", "content": "replacement immediately"}],
+                stream=False,
+            )
+            thread.join(timeout=10.0)
+            self.assertFalse(thread.is_alive())
+            self.assertIsInstance(first.get("error"), AcpTimeout)
+            self.assertEqual(second.choices[0].finish_reason, "stop")
+            self.assertTrue(second.choices[0].message.content)
+        finally:
+            for name in (
+                "HERMES_SESSION_KEY",
+                "FAKE_AGY_TEXT",
+                "FAKE_AGY_CHUNKS",
+                "FAKE_AGY_DELAY",
+                "FAKE_AGY_IGNORE_CANCEL",
+            ):
+                os.environ.pop(name, None)
+
+    def test_server_cancelled_result_raises_instead_of_returning_fallback(self) -> None:
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+
+        os.environ["FAKE_AGY_TEXT"] = ""
+        os.environ["FAKE_AGY_STOP_REASON"] = "cancelled"
+        os.environ["FAKE_AGY_NATIVE_OUTPUT"] = "Command exited with code 0."
+        try:
+            client = self._client()
+            with self.assertRaises(AcpTimeout) as caught:
+                client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": "server cancelled"}],
+                    stream=False,
+                )
+            self.assertIn("cancelled", str(caught.exception))
+        finally:
+            for name in ("FAKE_AGY_TEXT", "FAKE_AGY_STOP_REASON", "FAKE_AGY_NATIVE_OUTPUT"):
+                os.environ.pop(name, None)
+
+    def test_native_tool_spanning_a_bridge_continuation_is_not_stalled(self) -> None:
+        from agy_bridge_plugin.client import _REGISTRY
+
+        os.environ["AGY_STALL_TIMEOUT"] = "0.2"
+        os.environ["FAKE_AGY_NATIVE_TOOL_IN_PROGRESS"] = "1"
+        os.environ["FAKE_AGY_MCP_DELAY"] = "0.4"
+        try:
+            client = self._client()
+            tools = [_tool("render_widget")]
+            messages = [{"role": "user", "content": "CALL_TOOL now"}]
+            first = client.chat.completions.create(
+                model="gemini-4-neon", messages=messages, tools=tools, stream=False
+            )
+            self.assertEqual(first.choices[0].finish_reason, "tool_calls")
+            call = first.choices[0].message.tool_calls[0]
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.function.name,
+                                "arguments": call.function.arguments,
+                            },
+                        }
+                    ],
+                }
+            )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "name": call.function.name,
+                    "content": "tool finished",
+                }
+            )
+            second = client.chat.completions.create(
+                model="gemini-4-neon", messages=messages, tools=tools, stream=False
+            )
+            self.assertEqual(second.choices[0].finish_reason, "stop")
+            self.assertEqual(second.choices[0].message.content, "tool finished")
+            self.assertTrue(_REGISTRY.snapshot())
+        finally:
+            for name in (
+                "AGY_STALL_TIMEOUT",
+                "FAKE_AGY_NATIVE_TOOL_IN_PROGRESS",
+                "FAKE_AGY_MCP_DELAY",
+            ):
+                os.environ.pop(name, None)
+
+    def test_cancel_after_parked_tool_call_retires_and_replaces_cleanly(self) -> None:
+        from agy_bridge_plugin.client import _REGISTRY
+
+        os.environ["HERMES_SESSION_KEY"] = "parked-cancel-switch"
+        try:
+            client = self._client()
+            tools = [_tool("render_widget")]
+            messages = [{"role": "user", "content": "CALL_TOOL now"}]
+            first = client.chat.completions.create(
+                model="gemini-4-neon", messages=messages, tools=tools, stream=False
+            )
+            self.assertEqual(first.choices[0].finish_reason, "tool_calls")
+            old = _REGISTRY.snapshot()
+            self.assertTrue(old)
+            client.cancel()
+            self.assertTrue(old[0].retired)
+
+            replacement = client.chat.completions.create(
+                model="gemini-3.8-flash",
+                reasoning_effort="high",
+                messages=[{"role": "user", "content": "fresh after parked cancel"}],
+                stream=False,
+            )
+            self.assertEqual(replacement.choices[0].finish_reason, "stop")
+            text = replacement.choices[0].message.content or ""
+            self.assertEqual(text, "hello")
+            self.assertNotIn("BRIDGE CLOSED", text)
+            current = _REGISTRY.snapshot()
+            self.assertEqual(len(current), 1)
+            self.assertIsNot(current[0], old[0])
+        finally:
+            os.environ.pop("HERMES_SESSION_KEY", None)
+
+    def test_ephemeral_dispatches_do_not_retain_key_locks(self) -> None:
+        from agy_bridge_plugin.client import _REGISTRY
+
+        client = self._client()
+        for index in range(5):
+            key = f"aux:test:{index}:nonce"
+            conversation = client._conversation(
+                [{"role": "user", "content": f"aux {index}"}], ephemeral_key=key
+            )
+            self.assertIsNotNone(conversation)
+            _REGISTRY.evict(key)
+        self.assertEqual(len([key for key in _REGISTRY._key_locks if key.startswith("aux:")]), 0)
+
+    def test_stall_watchdog_aborts_a_silent_turn(self) -> None:
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+
+        os.environ["AGY_STALL_TIMEOUT"] = "0.2"
+        os.environ["FAKE_AGY_TEXT"] = "y" * 200
+        os.environ["FAKE_AGY_CHUNKS"] = "2"
+        os.environ["FAKE_AGY_DELAY"] = "1.0"
+        try:
+            client = self._client()
+            with self.assertRaises(AcpTimeout) as caught:
+                client.chat.completions.create(
+                    model="gemini-4-neon",
+                    messages=[{"role": "user", "content": "silent turn"}],
+                    stream=False,
+                )
+            self.assertIn("stalled", str(caught.exception))
+        finally:
+            for name in ("AGY_STALL_TIMEOUT", "FAKE_AGY_TEXT", "FAKE_AGY_CHUNKS", "FAKE_AGY_DELAY"):
+                os.environ.pop(name, None)
 
     def test_stream_shapes(self) -> None:
         client = self._client()

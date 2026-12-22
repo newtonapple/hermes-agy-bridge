@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -465,6 +466,11 @@ class Conversation:
         self.session: AcpSession | None = None
         self.prompt: Turn | None = None
         self.prompt_started_at = 0.0
+        self.last_activity_at = 0.0
+        self.cancel_requested = False
+        self.retired = False
+        self.closed = False
+        self._native_tools_active: dict[str, str] = {}
         self.text_parts: list[str] = []
         self.text_cursor = 0
         self.emitted_calls: set[str] = set()
@@ -543,10 +549,17 @@ class Conversation:
     def _on_update(self, update: dict[str, Any]) -> None:
         from .acp.events import classify_update
 
+        self.last_activity_at = time.monotonic()
         event = classify_update(update)
         if event.kind == "text" and event.text:
             self.text_parts.append(event.text)
         elif event.kind == "native_tool" and event.native is not None:
+            tool_id = event.native.tool_call_id or event.native.name
+            if event.native.status in {"pending", "in_progress"}:
+                if tool_id:
+                    self._native_tools_active[tool_id] = event.native.status
+            else:
+                self._native_tools_active.pop(tool_id, None)
             self.telemetry.emit(
                 "native_tool", tool=event.native.name, status=event.native.status
             )
@@ -565,6 +578,7 @@ class Conversation:
             )
 
     def _on_request(self, message: dict[str, Any]) -> Any:
+        self.last_activity_at = time.monotonic()
         if message.get("method") == "session/request_permission":
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
             # Do not send a config request from inside the permission handler:
@@ -913,6 +927,7 @@ class Conversation:
         return bool(_render_text(last.get("content")).strip())
 
     def _continue_turn(self, session: AcpSession, timeout: float) -> dict[str, Any]:
+        self._native_tools_active.clear()
         self.prompt = session.prompt(
             [{"type": "text", "text": "Continue from where you left off and give the final answer."}]
         )
@@ -981,6 +996,7 @@ class Conversation:
         blocks = self._seed_blocks(messages, text)
         if snapshot:
             blocks.append({"type": "text", "text": snapshot})
+        self._native_tools_active.clear()
         self.prompt = session.prompt(blocks)
         self._claim_compaction_seed(messages)
         self.prompt_started_at = time.monotonic()
@@ -1016,6 +1032,7 @@ class Conversation:
         blocks = self._seed_blocks(messages, text, images)
         if snapshot:
             blocks.append({"type": "text", "text": snapshot})
+        self._native_tools_active.clear()
         self.prompt = session.prompt(blocks)
         self._claim_compaction_seed(messages)
         self.prompt_started_at = time.monotonic()
@@ -1047,8 +1064,13 @@ class Conversation:
         timeout: float,
     ) -> dict[str, Any]:
         with self.lock:
+            if self.retired:
+                raise _ConversationRetired("agy conversation retired")
             self._begin_pool_turn()
             try:
+                if self.retired or self.cancel_requested:
+                    self._abort_turn_state("turn cancelled")
+                    raise AcpTimeout("agy turn cancelled before completion")
                 return self._run_locked(
                     messages=messages,
                     tools=tools,
@@ -1068,6 +1090,9 @@ class Conversation:
         effort: str,
         timeout: float,
     ) -> dict[str, Any]:
+        if self.retired or self.cancel_requested:
+            self._abort_turn_state("turn cancelled")
+            raise AcpTimeout("agy turn cancelled before completion")
         self.last_native = None
         self.context_used = 0
         # A follow-up request may omit ``tools``; keep the live catalog so
@@ -1080,6 +1105,9 @@ class Conversation:
         bypass = _hermes_approval_bypass(self.hermes_session_key)
         self._sync_agy_mode(session, bypass)
         self.apply_model(session, model, effort)
+        if self.retired or self.cancel_requested:
+            self._abort_turn_state("turn cancelled")
+            raise AcpTimeout("agy turn cancelled before completion")
 
         action = classify_turn(messages, {call.call_id for call in self.calls.pending()})
         if (
@@ -1188,6 +1216,7 @@ class Conversation:
                     self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
                     if snapshot:
                         blocks.append({"type": "text", "text": snapshot})
+                self._native_tools_active.clear()
                 self.prompt = session.prompt(blocks)
                 self._claim_compaction_seed(messages)
                 self.prompt_started_at = time.monotonic()
@@ -1208,17 +1237,31 @@ class Conversation:
 
     def _await_turn(self, turn: Turn, timeout: float) -> dict[str, Any]:
         deadline = time.monotonic() + max(1.0, timeout)
+        self.last_activity_at = time.monotonic()
         while True:
+            if self.cancel_requested:
+                self._abort_turn_state("turn cancelled")
+                raise AcpTimeout("agy turn cancelled before completion")
             if turn.done:
                 try:
                     result: PromptResult = turn.wait(timeout=5.0)
                 except BaseException:
-                    # A failed settlement still ends this prompt: clear it so an
-                    # active check cannot protect the conversation forever, and
-                    # refresh the idle clock at the same boundary.
-                    self.prompt = None
-                    self._touch_pool()
+                    self._abort_turn_state("turn failed")
                     raise
+                stop = str(result.stop_reason or "").strip().lower()
+                if self.cancel_requested or stop in {"cancelled", "canceled"}:
+                    usage = _turn_usage(
+                        result.usage if isinstance(result.usage, dict) else {},
+                        self.context_used,
+                        self.last_context_used,
+                    )
+                    self.telemetry.emit(
+                        "turn_end",
+                        stop=result.stop_reason or "cancelled",
+                        output=usage["completion_tokens"],
+                    )
+                    self._abort_turn_state("turn cancelled")
+                    raise AcpTimeout("agy turn cancelled before completion")
                 pending_directives = list(self.pending_directives)
                 text = self._take_text(finish=True)
                 if not text.strip():
@@ -1226,6 +1269,7 @@ class Conversation:
                 self.prompt = None
                 self.session_fresh = False
                 self._drop_spills()
+                self._native_tools_active.clear()
                 if self.persist and self.session is not None and self.record_key:
                     self.store.save(
                         self.profile,
@@ -1266,9 +1310,24 @@ class Conversation:
                     "finish_reason": "tool_calls",
                     "usage": _fallback_usage(self._native_occupancy()),
                 }
-            if time.monotonic() > deadline:
-                if self.session is not None:
-                    self.session.cancel()
+            now = time.monotonic()
+            stall_timeout = float(getattr(self.config, "stall_timeout", 0.0) or 0.0)
+            if (
+                stall_timeout > 0
+                and not self._native_tools_active
+                and now - self.last_activity_at > stall_timeout
+            ):
+                self.telemetry.emit(
+                    "stall_timeout",
+                    timeout=stall_timeout,
+                    silent_s=round(now - self.last_activity_at, 1),
+                )
+                self._abort_turn_state("turn stalled")
+                raise AcpTimeout(
+                    f"agy turn stalled for {stall_timeout:g}s without an update"
+                )
+            if now > deadline:
+                self._abort_turn_state("turn timed out")
                 raise AcpTimeout(f"agy turn exceeded {timeout:g}s")
             time.sleep(0.05)
 
@@ -1341,8 +1400,44 @@ class Conversation:
             self.text_cursor = 0
         return text
 
+    def cancel(self, reason: str = "turn cancelled") -> None:
+        """External cancel (interrupt, timeout, model switch): make the turn fail."""
+        self.cancel_requested = True
+        self.retired = True
+        self._abandon_calls(reason)
+        prompt = self.prompt
+        if prompt is not None:
+            try:
+                prompt.cancel()
+            except Exception:  # noqa: BLE001 - cancel must not raise
+                pass
+
+    def _abort_turn_state(self, reason: str) -> None:
+        """Clear everything a failed/cancelled/stalled turn may have left."""
+        prompt = self.prompt
+        self.prompt = None
+        self.cancel_requested = False
+        self.session_fresh = False
+        self.retired = True
+        self._drop_spills()
+        self._take_text(finish=True)
+        self.pending_directives = []
+        self._native_tools_active.clear()
+        self._abandon_calls(reason)
+        if prompt is not None and not prompt.done:
+            try:
+                if self.session is not None:
+                    self.session.cancel()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+        self._touch_pool()
+
     def close(self) -> None:
         with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.retired = True
             self._drop_spills()
             self._abandon_calls("conversation closed")
             try:
@@ -1363,6 +1458,10 @@ class Conversation:
                 except Exception:  # noqa: BLE001
                     pass
                 self.session = None
+
+
+class _ConversationRetired(AcpClosed):
+    """Raised when a queued request reaches a conversation being replaced."""
 
 
 def _finish_reason(stop_reason: str) -> str:
@@ -1394,6 +1493,28 @@ class _ConversationRegistry:
         self._lock = threading.RLock()
         self._items: dict[str, Conversation] = {}
         self._pool: ProcessPool | None = None
+        self._key_locks: dict[str, list] = {}
+
+    @contextmanager
+    def _key_lock(self, key: str):
+        with self._lock:
+            entry = self._key_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._key_locks[key] = entry
+            entry[1] += 1
+            lock = entry[0]
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+            with self._lock:
+                current = self._key_locks.get(key)
+                if current is entry:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        self._key_locks.pop(key, None)
 
     def get(
         self,
@@ -1405,37 +1526,54 @@ class _ConversationRegistry:
         args: list[str],
         persist: bool = True,
     ) -> Conversation:
-        with self._lock:
-            if self._pool is None:
-                self._pool = ProcessPool(command, args, idle_ttl=config.idle_ttl)
-            existing = self._items.get(key)
-            if existing is not None:
-                return existing
-            conversation = Conversation(
-                key=key,
-                profile=PROFILE,
-                cwd=cwd,
-                config=config,
-                pool=self._pool,
-                store=SessionStore(),
-                telemetry=Telemetry(enabled=config.telemetry),
-                command=command,
-                args=args,
-                persist=persist,
-            )
-            self._items[key] = conversation
-            return conversation
+        with self._key_lock(key):
+            retired: Conversation | None = None
+            with self._lock:
+                if self._pool is None:
+                    self._pool = ProcessPool(command, args, idle_ttl=config.idle_ttl)
+                existing = self._items.get(key)
+                if existing is not None and not existing.retired:
+                    return existing
+                if existing is not None:
+                    self._items.pop(key, None)
+                    retired = existing
+            if retired is not None:
+                retired.close()
+            with self._lock:
+                pool = self._pool
+                if pool is None:
+                    raise AcpError("agy bridge registry is closed")
+                conversation = Conversation(
+                    key=key,
+                    profile=PROFILE,
+                    cwd=cwd,
+                    config=config,
+                    pool=pool,
+                    store=SessionStore(),
+                    telemetry=Telemetry(enabled=config.telemetry),
+                    command=command,
+                    args=args,
+                    persist=persist,
+                )
+                self._items[key] = conversation
+                return conversation
 
     def get_by_key(self, key: str) -> Conversation | None:
         with self._lock:
             return self._items.get(key)
 
-    def evict(self, key: str) -> None:
-        """Drop a dead conversation but keep its durable native-session record."""
-        with self._lock:
-            conversation = self._items.pop(key, None)
-        if conversation is not None:
-            conversation.close()
+    def evict(self, key: str, conversation: Conversation | None = None) -> bool:
+        """Drop a conversation by identity; keep its durable native-session record."""
+        with self._key_lock(key):
+            with self._lock:
+                existing = self._items.get(key)
+                if existing is None:
+                    return False
+                if conversation is not None and existing is not conversation:
+                    return False
+                del self._items[key]
+            existing.close()
+            return True
 
     def close(self) -> None:
         with self._lock:
@@ -1443,6 +1581,7 @@ class _ConversationRegistry:
             self._items.clear()
             pool = self._pool
             self._pool = None
+            self._key_locks.clear()
         for item in items:
             item.close()
         if pool is not None:
@@ -1608,25 +1747,35 @@ class AgyClient:
             thread_name=caller_thread
         )
         try:
-            conversation = self._conversation(request_messages, ephemeral_key=ephemeral_key)
-            if conversation is None:
-                raise AcpError("agy bridge: could not derive a conversation identity")
-            if ephemeral_key.startswith(_BACKGROUND_REVIEW_KEY_PREFIX):
-                # The review prompt says "the conversation above" but a fresh
-                # native session has none of it: seed the bounded snapshot once
-                # so the review can read the session it was spawned for.
-                conversation.needs_snapshot = True
-            try:
-                outcome = conversation.run(
-                    messages=request_messages,
-                    tools=request_tools,
-                    model=request_model,
-                    effort=effort,
-                    timeout=request_timeout,
-                )
-            except (AcpClosed, AcpTimeout):
-                _REGISTRY.evict(conversation.key)
-                raise
+            outcome = None
+            for attempt in range(2):
+                conversation = self._conversation(request_messages, ephemeral_key=ephemeral_key)
+                if conversation is None:
+                    raise AcpError("agy bridge: could not derive a conversation identity")
+                if ephemeral_key.startswith(_BACKGROUND_REVIEW_KEY_PREFIX):
+                    # The review prompt says "the conversation above" but a fresh
+                    # native session has none of it: seed the bounded snapshot once
+                    # so the review can read the session it was spawned for.
+                    conversation.needs_snapshot = True
+                try:
+                    outcome = conversation.run(
+                        messages=request_messages,
+                        tools=request_tools,
+                        model=request_model,
+                        effort=effort,
+                        timeout=request_timeout,
+                    )
+                    break
+                except _ConversationRetired:
+                    _REGISTRY.evict(conversation.key, conversation)
+                    if attempt == 0:
+                        continue
+                    raise
+                except (AcpClosed, AcpTimeout):
+                    _REGISTRY.evict(conversation.key, conversation)
+                    raise
+            if outcome is None:
+                raise AcpError("agy bridge: no conversation outcome")
             usage = outcome.get("usage") or {}
             text = str(outcome.get("text") or "")
             calls = [
@@ -1679,6 +1828,5 @@ class AgyClient:
             if conversation is None:
                 continue
             prompt = conversation.prompt
-            if prompt is not None and not prompt.done:
-                conversation._abandon_calls("turn cancelled")
-                prompt.cancel()
+            if (prompt is not None and not prompt.done) or conversation.calls.pending():
+                conversation.cancel()

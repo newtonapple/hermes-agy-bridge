@@ -44,7 +44,13 @@
      the assistant message with `finish_reason="tool_calls"`;
    - the ACP turn completes, which returns text, usage and a stop reason.
 6. A new user message while a prompt is in flight abandons the parked calls,
-   cancels the old turn and starts a new one on the same session.
+   cancels the old turn and starts a new one on the same session. An external
+   cancel (interrupt, timeout or model switch) makes the in-flight call fail
+   instead of returning a fallback tool result as a successful reply.
+7. A silent turn with no ACP update for `stall_timeout` (420 seconds by default)
+   is cancelled with a timeout; a native tool still in progress is not counted
+   as a stall. This keeps an upstream stream stall from hanging the turn for
+   Hermes' full 1800-second non-streaming limit.
 
 Native tool events never retire the session. They update telemetry and, when a
 turn ends without assistant text, may supply a short fallback message.

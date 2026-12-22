@@ -456,6 +456,49 @@ class TurnCompletionKeepsLevelTest(_AgyFixture):
         self.assertEqual(record.thinking, "high")
 
 
+class ResumeSwitchModelTest(_AgyFixture):
+    """An old thread resumes and a mid-conversation model switch reaches the server."""
+
+    def test_resume_then_switch_base_model_mid_conversation(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        methods = Path(tempfile.mkdtemp(dir=self._home.name)) / "methods.log"
+        self.set_env(FAKE_AGY_TEXT="ok", FAKE_AGY_METHOD_LOG=str(methods))
+        conversation = self.conversation(key="resume-switch")
+        first = conversation.run(
+            messages=[{"role": "user", "content": "first"}],
+            tools=[],
+            model="gemini-4-neon",
+            effort="medium",
+            timeout=30.0,
+        )
+        self.assertEqual(first["finish_reason"], "stop")
+        conversation.close()
+
+        # A new Conversation simulates a gateway restart: the durable record
+        # resumes the native session, then the next turn switches model.
+        methods.write_text("", encoding="utf-8")
+        resumed = self.conversation(key="resume-switch")
+        second = resumed.run(
+            messages=[
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "second, with another model"},
+            ],
+            tools=[],
+            model="gemini-3.8-flash",
+            effort="high",
+            timeout=30.0,
+        )
+        self.assertEqual(second["finish_reason"], "stop")
+        self.assertEqual(resumed.current_model, "gemini-3.8-flash-high")
+        self.assertEqual(self.server_state(resumed.session), ("gemini-3.8-flash", "high"))
+        calls = methods.read_text(encoding="utf-8").splitlines()
+        self.assertIn("session/load", calls)
+        self.assertNotIn("session/new", calls)
+
+
 class ServerUpdateReapplyTest(_AgyFixture):
     """A server-authored option update voids the reuse guard."""
 

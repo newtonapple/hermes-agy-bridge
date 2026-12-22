@@ -456,6 +456,71 @@ class NativeOccupancyTest(_FakeConversationTest):
         self.assertEqual(outcome["usage"]["prompt_tokens"], 0)
         self.assertEqual(outcome["usage"]["initial_prompt_tokens"], 1234)
 
+    def test_cancel_during_pool_acquisition_prevents_recovery_prompt(self) -> None:
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+
+        conversation = self.conversation(key="cancel-during-pin")
+        tools = [_tool("render_widget")]
+        messages = [{"role": "user", "content": "CALL_TOOL now"}]
+        first = conversation.run(
+            messages=messages,
+            tools=tools,
+            model="gemini-4-neon",
+            effort="medium",
+            timeout=30.0,
+        )
+        self.assertEqual(first["finish_reason"], "tool_calls")
+        call = first["tool_calls"][0]
+        messages.append(_assistant_tool_call(call))
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "name": call["name"],
+                "content": "the bridge result",
+            }
+        )
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_begin = conversation._begin_pool_turn
+
+        def blocked_begin() -> None:
+            entered.set()
+            self.assertTrue(release.wait(5.0))
+            real_begin()
+
+        conversation._begin_pool_turn = blocked_begin  # type: ignore[method-assign]
+        result: dict = {}
+
+        def continue_turn() -> None:
+            try:
+                result["outcome"] = conversation.run(
+                    messages=messages,
+                    tools=tools,
+                    model="gemini-4-neon",
+                    effort="medium",
+                    timeout=30.0,
+                )
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                result["error"] = exc
+
+        with mock.patch.object(
+            conversation,
+            "_recover",
+            side_effect=AssertionError("recovery must not run after cancel"),
+        ) as recover:
+            thread = threading.Thread(target=continue_turn, daemon=True)
+            thread.start()
+            self.assertTrue(entered.wait(5.0))
+            conversation.cancel("turn cancelled")
+            release.set()
+            thread.join(timeout=10.0)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(recover.called)
+        self.assertNotIn("outcome", result)
+        self.assertIsInstance(result.get("error"), AcpTimeout)
+
     def test_a_failed_completed_turn_clears_the_active_prompt(self) -> None:
         from types import SimpleNamespace
 
