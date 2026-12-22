@@ -395,7 +395,11 @@ class BatchedToolResultTurnTest(_FakeConversationTest):
         self.assertEqual(outcome["text"].count("FIRST-RESULT-TEXT"), 1)
         self.assertEqual(outcome["text"].count("SECOND-RESULT-TEXT"), 1)
         # The retained occupancy still anchors Hermes' usage: nothing was rebuilt.
-        self.assertEqual(outcome["usage"]["initial_prompt_tokens"], 1234)
+        self.assertEqual(
+            outcome["usage"]["initial_prompt_tokens"]
+            + outcome["usage"]["completion_tokens"],
+            1234,
+        )
         self.assertEqual(conversation.last_context_used, 1234)
 
     def test_a_batch_after_a_compaction_summary_keeps_the_rotated_occupancy(self) -> None:
@@ -445,7 +449,11 @@ class BatchedToolResultTurnTest(_FakeConversationTest):
         # The continuation's own ACP billing stands; the retained occupancy rides
         # the anchor, exactly as it does for an unbatched tool result.
         self.assertEqual(outcome["usage"]["prompt_tokens"], 100)
-        self.assertEqual(outcome["usage"]["initial_prompt_tokens"], 1234)
+        self.assertEqual(
+            outcome["usage"]["initial_prompt_tokens"]
+            + outcome["usage"]["completion_tokens"],
+            1234,
+        )
         # No rebuild, no second rotation, no new native session for the batch.
         events = [event for event, _fields in telemetry.events]
         self.assertNotIn("recovery", events)

@@ -58,11 +58,18 @@ The Pi bridge replaces `total_tokens` with `turn.contextUsed`, which comes from
 `usage_update.used`. It also clamps `input + cacheRead` so Pi's overflow
 detector does not trigger on billing totals that span several model inferences.
 
-This plugin does the same with the occupancy frame. It maps
-`usage_update.used` to `prompt_tokens` and `total_tokens`, and keeps
-`inputTokens` and `cachedReadTokens` as billing fields. Hermes uses
-`prompt_tokens` for compaction, so that is the field that has to reflect
-occupancy.
+This plugin does the same with the occupancy frame while keeping ACP's raw
+per-turn response counts in `prompt_tokens`, `prompt_tokens_details.cached_tokens`
+and `total_tokens`. When a fresh or retained occupancy reading is positive it
+maps `usage_update.used` to `initial_prompt_tokens` (occupancy minus reported
+completion, because Hermes adds completion when anchoring) and caps
+`initial_cached_tokens` at the context prompt. Hermes reads the initial fields
+for compaction and the usage anchor, so cumulative cache reads across internal
+inferences cannot trigger early compaction. With no occupancy reading the raw
+billing fields stand. Hermes lacks a separate context-completion field, so when
+cumulative billed output reaches occupancy the anchor cannot also match
+occupancy exactly; preflight pressure still prefers the anchored total, while
+Hermes' compressor verdict reads the prompt-only part.
 
 ## Single prompt size
 

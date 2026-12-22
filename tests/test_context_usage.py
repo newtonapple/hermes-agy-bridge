@@ -188,7 +188,8 @@ class NativeOccupancyTest(_FakeConversationTest):
         self.assertGreater(completion, 0)
         self.assertEqual(second["usage"]["prompt_tokens"], 100)
         self.assertEqual(second["usage"]["total_tokens"], 100 + completion)
-        self.assertEqual(second["usage"]["initial_prompt_tokens"], 1234)
+        self.assertEqual(second["usage"]["initial_prompt_tokens"], 1234 - completion)
+        self.assertEqual(second["usage"]["initial_prompt_tokens"] + completion, 1234)
         self.assertEqual(second["usage"]["prompt_tokens_details"]["cached_tokens"], 50)
         self.assertEqual(conversation.last_context_used, 1234)
 
@@ -249,8 +250,151 @@ class NativeOccupancyTest(_FakeConversationTest):
         self.assertEqual(usage["prompt_tokens"], 100)
         self.assertGreater(usage["completion_tokens"], 0)
         self.assertEqual(usage["total_tokens"], 100 + usage["completion_tokens"])
-        self.assertEqual(usage["initial_prompt_tokens"], 1234)
+        self.assertEqual(
+            usage["initial_prompt_tokens"], 1234 - usage["completion_tokens"]
+        )
+        self.assertEqual(
+            usage["initial_prompt_tokens"] + usage["completion_tokens"], 1234
+        )
+        self.assertEqual(usage["initial_cached_tokens"], 50)
         self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 50)
+
+    def test_cumulative_cache_does_not_inflate_hermes_context(self) -> None:
+        """Raw multi-inference billing stays raw; Hermes compacts on occupancy."""
+        from agent.usage_anchor import (
+            anchored_context_tokens,
+            capture_usage_anchor,
+        )
+        from agent.usage_pricing import normalize_usage
+
+        from agy_bridge_plugin.client import _usage_payload
+        from agy_bridge_plugin.openai_shapes import completion_response
+
+        # The observed long turn: 290,819 native occupancy, but ACP billing sums
+        # six internal inferences to 1,738,663 cached input tokens.
+        raw = {
+            "inputTokens": 1_738_663,
+            "outputTokens": 87_544,
+            "totalTokens": 1_826_207,
+            "cachedReadTokens": 1_738_663,
+            "thoughtTokens": 0,
+        }
+        usage = _usage_payload(raw, occupancy=290_819)
+        self.assertEqual(usage["prompt_tokens"], 1_738_663)
+        self.assertEqual(usage["total_tokens"], 1_826_207)
+        self.assertEqual(usage["initial_prompt_tokens"], 290_819 - 87_544)
+        self.assertEqual(usage["initial_cached_tokens"], 290_819 - 87_544)
+        self.assertLessEqual(
+            usage["initial_cached_tokens"], usage["initial_prompt_tokens"]
+        )
+        self.assertLess(usage["initial_prompt_tokens"], int(1_048_576 * 0.85))
+
+        response = completion_response("gemini-4-neon", "ok", [], usage, "stop")
+        canonical = normalize_usage(response.usage)
+        self.assertEqual(canonical.prompt_tokens, 1_738_663)
+        self.assertEqual(canonical.cache_read_tokens, 1_738_663)
+
+        # Hermes record_response_usage takes context_prompt_tokens from
+        # initial_prompt_tokens before feeding the compressor and anchor.
+        context_prompt = getattr(response.usage, "initial_prompt_tokens", None)
+        self.assertEqual(context_prompt, 290_819 - 87_544)
+        messages = [{"role": "user", "content": "hello"}]
+        anchor = capture_usage_anchor(
+            context_prompt, response.usage.completion_tokens, messages
+        )
+        self.assertIsNotNone(anchor)
+        self.assertEqual(anchor["prompt_tokens"], 290_819 - 87_544)
+        self.assertEqual(anchored_context_tokens(messages, anchor), 290_819)
+        self.assertLess(
+            anchored_context_tokens(messages, anchor), int(1_048_576 * 0.85)
+        )
+
+    def test_anchor_pressure_near_threshold_equals_native_occupancy(self) -> None:
+        from agent.usage_anchor import (
+            anchored_context_tokens,
+            capture_usage_anchor,
+        )
+
+        from agy_bridge_plugin.client import _usage_payload
+
+        threshold = int(1_048_576 * 0.85)
+        messages = [{"role": "user", "content": "hello"}]
+        raw = {
+            "inputTokens": 5_000_000,
+            "outputTokens": 87_544,
+            "totalTokens": 5_087_544,
+            "cachedReadTokens": 5_000_000,
+        }
+        for occupancy, expected_compressed in (
+            (850_000, False),
+            (900_000, True),
+        ):
+            usage = _usage_payload(raw, occupancy=occupancy)
+            anchor = capture_usage_anchor(
+                usage["initial_prompt_tokens"],
+                usage["completion_tokens"],
+                messages,
+            )
+            self.assertIsNotNone(anchor)
+            pressure = anchored_context_tokens(messages, anchor)
+            self.assertEqual(pressure, occupancy)
+            self.assertEqual(pressure >= threshold, expected_compressed)
+
+    def test_a_cached_split_smaller_than_occupancy_is_kept(self) -> None:
+        from agy_bridge_plugin.client import _usage_payload
+
+        usage = _usage_payload(
+            {
+                "inputTokens": 100,
+                "outputTokens": 10,
+                "totalTokens": 110,
+                "cachedReadTokens": 50,
+            },
+            occupancy=60,
+        )
+        self.assertEqual(usage["initial_prompt_tokens"], 50)
+        self.assertEqual(usage["initial_cached_tokens"], 50)
+
+    def test_cached_reads_above_raw_input_still_cap_context_split(self) -> None:
+        from agent.usage_pricing import normalize_usage
+
+        from agy_bridge_plugin.client import _usage_payload
+        from agy_bridge_plugin.openai_shapes import completion_response
+
+        usage = _usage_payload(
+            {
+                "inputTokens": 100,
+                "outputTokens": 10,
+                "totalTokens": 110,
+                "cachedReadTokens": 150,
+            },
+            occupancy=60,
+        )
+        self.assertEqual(usage["prompt_tokens"], 100)
+        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 150)
+        self.assertEqual(usage["initial_prompt_tokens"], 50)
+        self.assertEqual(usage["initial_cached_tokens"], 50)
+        response = completion_response("gemini-4-neon", "ok", [], usage, "stop")
+        canonical = normalize_usage(response.usage)
+        self.assertEqual(canonical.prompt_tokens, 150)
+        self.assertEqual(canonical.total_tokens, 160)
+
+    def test_cumulative_output_above_occupancy_keeps_raw_billing(self) -> None:
+        from agy_bridge_plugin.client import _usage_payload
+
+        usage = _usage_payload(
+            {
+                "inputTokens": 100,
+                "outputTokens": 500,
+                "totalTokens": 600,
+                "cachedReadTokens": 50,
+            },
+            occupancy=100,
+        )
+        self.assertEqual(usage["completion_tokens"], 500)
+        self.assertEqual(usage["total_tokens"], 600)
+        self.assertEqual(usage["initial_prompt_tokens"], 1)
+        self.assertEqual(usage["initial_cached_tokens"], 1)
 
     def test_an_all_zero_result_usage_falls_back_without_billing(self) -> None:
         self.set_env(FAKE_AGY_USAGE_USED="1234", FAKE_AGY_ZERO_RESULT_USAGE="1")
@@ -390,6 +534,7 @@ class FallbackAccountingTest(_FakeConversationTest):
         self.assertEqual(usage["completion_tokens"], 0)
         self.assertEqual(usage["total_tokens"], 0)
         self.assertEqual(usage["initial_prompt_tokens"], 1234)
+        self.assertEqual(usage["initial_cached_tokens"], 0)
         self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 0)
         self.assertEqual(usage["thought_tokens"], 0)
 

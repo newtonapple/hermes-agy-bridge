@@ -334,28 +334,43 @@ def _system_text(messages: list[dict], limit: int = 12000) -> str:
 _BILLING_FIELDS = ("inputTokens", "outputTokens", "totalTokens", "cachedReadTokens", "thoughtTokens")
 
 
-def _usage_payload(usage: dict[str, Any], context_used: int = 0) -> dict[str, int]:
-    """OpenAI-shaped usage with agy's live occupancy as the context total.
+def _usage_payload(usage: dict[str, Any], occupancy: int = 0) -> dict[str, Any]:
+    """OpenAI-shaped usage with raw ACP billing and agy's occupancy anchor.
 
     ACP ``PromptResponse.usage`` sums input/cache/output over every inference
-    of a multi-step turn, so its total is billing, not context length. The
-    ``usage_update.used`` frame is the live occupancy (the reference bridge
-    does the same substitution for pi, issue #12). Hermes uses
-    ``prompt_tokens`` for compaction, so give it occupancy minus output.
+    of a multi-step turn, so its total is billing, not context length. Keep
+    that billing in the standard fields and report the native occupancy in
+    ``initial_prompt_tokens``/``initial_cached_tokens``, the same first-hop
+    split Hermes uses for Gemini long decodes. Hermes reads those initial
+    fields for compaction and its usage anchor without rewriting session
+    billing. The initial cache split is capped at the occupancy so the context
+    buckets Hermes reads never have more cache than prompt.
     """
     prompt = int(usage.get("inputTokens") or 0)
     completion = int(usage.get("outputTokens") or 0)
+    cached = int(usage.get("cachedReadTokens") or 0)
+    occupancy_int = max(0, int(occupancy or 0))
+    context_prompt = 0
+    if occupancy_int > 0:
+        # Hermes' usage anchor and preflight pressure add completion_tokens to
+        # initial_prompt_tokens. Acp completion is cumulative over every
+        # inference in a multi-step turn, so subtract it from occupancy; the
+        # anchor total then equals native occupancy, not occupancy plus output.
+        # Keep a positive initial prompt so Hermes stays on the context path
+        # even when cumulative billed output exceeds occupancy.
+        context_prompt = max(1, occupancy_int - completion)
     total = int(usage.get("totalTokens") or (prompt + completion))
-    if context_used > 0:
-        prompt = max(0, int(context_used) - completion)
-        total = int(context_used)
-    return {
+    payload: dict[str, Any] = {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": total,
-        "prompt_tokens_details": {"cached_tokens": int(usage.get("cachedReadTokens") or 0)},
+        "prompt_tokens_details": {"cached_tokens": cached},
         "thought_tokens": int(usage.get("thoughtTokens") or 0),
     }
+    if context_prompt > 0:
+        payload["initial_prompt_tokens"] = context_prompt
+        payload["initial_cached_tokens"] = min(cached, context_prompt)
+    return payload
 
 
 def _fallback_usage(occupancy: int) -> dict[str, Any]:
@@ -372,6 +387,7 @@ def _fallback_usage(occupancy: int) -> dict[str, Any]:
         "completion_tokens": 0,
         "total_tokens": 0,
         "initial_prompt_tokens": int(occupancy or 0),
+        "initial_cached_tokens": 0,
         "prompt_tokens_details": {"cached_tokens": 0},
         "thought_tokens": 0,
     }
@@ -382,22 +398,20 @@ def _turn_usage(
 ) -> dict[str, Any]:
     """OpenAI-shaped usage for one completed ACP turn.
 
-    ``result.usage`` is per-turn billing. Only a fresh ``usage_update`` frame
-    makes its input comparable to the context length; on a tool continuation
-    there is no new frame, so the raw ACP billing stands and the retained
-    occupancy rides ``initial_prompt_tokens`` for Hermes' anchor. A result
-    with no billing at all is an anchor-only fallback, never billed again.
+    ``result.usage`` is per-turn billing and stays raw in the standard fields.
+    The last positive native occupancy, fresh or retained, rides
+    ``initial_prompt_tokens`` so Hermes' compaction threshold and usage anchor
+    read context space rather than the cumulative multi-step billing sum. A
+    result with no billing at all is an anchor-only fallback, never billed
+    again.
     """
     billed = bool(result_usage) and any(
         int(result_usage.get(field) or 0) != 0 for field in _BILLING_FIELDS
     )
+    occupancy = context_used or last_context_used
     if not billed:
-        return _fallback_usage(context_used or last_context_used)
-    if context_used > 0:
-        return _usage_payload(result_usage, context_used)
-    usage = _usage_payload(result_usage, 0)
-    usage["initial_prompt_tokens"] = int(last_context_used or 0)
-    return usage
+        return _fallback_usage(occupancy)
+    return _usage_payload(result_usage, occupancy)
 
 
 def _mcp_result(text: str, *, is_error: bool = False) -> dict[str, Any]:

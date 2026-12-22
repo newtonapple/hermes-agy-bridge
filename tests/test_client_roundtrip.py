@@ -620,8 +620,8 @@ class ClientRoundTripTest(unittest.TestCase):
         finally:
             os.environ.pop("FAKE_AGY_ECHO_JSON", None)
 
-    def test_fresh_occupancy_beats_raw_billing(self) -> None:
-        """A 1234 occupancy with a 20-token reply is prompt 1214, not raw 10."""
+    def test_fresh_occupancy_anchors_context_without_rewriting_billing(self) -> None:
+        """A 1234 occupancy anchors context; raw 10/20 billing stays intact."""
         os.environ["FAKE_AGY_USAGE_USED"] = "1234"
         os.environ["FAKE_AGY_TEXT"] = "x" * 20
         try:
@@ -636,9 +636,11 @@ class ClientRoundTripTest(unittest.TestCase):
             os.environ.pop("FAKE_AGY_TEXT", None)
 
         usage = response.usage
+        self.assertEqual(usage.prompt_tokens, 10)
         self.assertEqual(usage.completion_tokens, 20)
-        self.assertEqual(usage.prompt_tokens, 1214)
-        self.assertEqual(usage.total_tokens, 1234)
+        self.assertEqual(usage.total_tokens, 30)
+        self.assertEqual(usage.initial_prompt_tokens, 1214)
+        self.assertEqual(usage.initial_cached_tokens, 0)
 
     def test_stream_shapes(self) -> None:
         client = self._client()
@@ -650,9 +652,13 @@ class ClientRoundTripTest(unittest.TestCase):
         self.assertTrue(chunks)
         self.assertEqual(chunks[0].choices[0].delta.role, "assistant")
         self.assertEqual(chunks[-1].choices, [])
-        # Occupancy, not the billing sum: fake used = 10 + len("hello").
+        # Raw billing stays, occupancy anchors context.
         self.assertEqual(chunks[-1].usage.prompt_tokens, 10)
         self.assertEqual(chunks[-1].usage.total_tokens, 10 + len("hello"))
+        self.assertEqual(
+            chunks[-1].usage.initial_prompt_tokens,
+            chunks[-1].usage.prompt_tokens,
+        )
         from agy_bridge_plugin.models import context_length_for
 
         # The fake ACP reports 1,048,576 in usage_update.size, like real agy.

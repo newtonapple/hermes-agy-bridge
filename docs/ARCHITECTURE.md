@@ -84,10 +84,24 @@ per model in `cache/agy-bridge/context.json` and returns it from
 Hermes keeps its own fallback for the first turn. The plugin never invents a
 window.
 
-`usage_update.used` is the live context occupancy. The plugin maps it to
-`prompt_tokens` and `total_tokens`. The ACP prompt response carries billing
-totals across several model inferences, and those numbers are not suitable for
-Hermes' compaction logic.
+`usage_update.used` is the live context occupancy. The ACP prompt response
+carries billing totals across several model inferences, so the plugin keeps
+those raw response fields for billing and reports occupancy through
+`initial_prompt_tokens`, with `initial_cached_tokens` capped at the context
+prompt. Hermes' usage anchor adds completion to the initial prompt, so the
+plugin sets the initial prompt to occupancy minus the reported completion;
+prompt plus completion then equals native occupancy. That is the split Hermes
+uses for Gemini long decodes: compaction and the usage anchor read the initial
+fields, while Hermes normalizes the raw response fields into session totals.
+
+Two Hermes limitations remain. Hermes uses the same `completion_tokens` for
+billing and for the anchor, so when cumulative billed output is at least the
+native occupancy the initial prompt is clamped to 1 and the anchor is slightly
+above occupancy; a fully exact split needs an upstream context-completion
+override. Hermes also passes only the initial prompt to its post-compaction
+verdict and budget rearm, though preflight pressure and compaction decisions
+use the anchored prompt-plus-completion total. A rotated session keeps the last
+occupancy anchor until a fresh positive reading arrives.
 
 `agy` truncates a single ACP prompt at roughly 190 KB. The client writes a
 larger user message to `cache/agy-bridge/inbound/<hash>.txt` with mode `0600`
