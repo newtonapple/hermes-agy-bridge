@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from unittest import mock
 
 from . import PLUGIN, ROOT
 
@@ -497,6 +498,214 @@ class ResumeSwitchModelTest(_AgyFixture):
         calls = methods.read_text(encoding="utf-8").splitlines()
         self.assertIn("session/load", calls)
         self.assertNotIn("session/new", calls)
+
+
+class LifecycleFollowupTest(_AgyFixture):
+    """Recovery keeps the requested model; transient resume keeps the record."""
+
+    def test_recovery_reapplies_the_requested_model_and_effort(self) -> None:
+        self.set_env(FAKE_AGY_TEXT="ok")
+        conversation = self.conversation(key="recover-model")
+        outcome = conversation.run(
+            messages=[
+                {"role": "user", "content": "earlier"},
+                {"role": "assistant", "content": "stale answer"},
+            ],
+            tools=[],
+            model="gemini-3.8-flash",
+            effort="high",
+            timeout=30.0,
+        )
+        self.assertEqual(outcome["finish_reason"], "stop")
+        self.assertEqual(conversation.current_model, "gemini-3.8-flash-high")
+        self.assertEqual(conversation.current_level, "high")
+        self.assertEqual(
+            self.server_state(conversation.session), ("gemini-3.8-flash", "high")
+        )
+
+    def test_cancel_during_recovery_model_selection_submits_no_prompt(self) -> None:
+        import threading
+        from pathlib import Path
+
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+
+        methods = Path(self._home.name) / "recovery-cancel.log"
+        self.set_env(FAKE_AGY_TEXT="ok", FAKE_AGY_METHOD_LOG=str(methods))
+        conversation = self.conversation(key="recover-cancel")
+        original_apply = conversation.apply_model
+        calls = 0
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked_apply(session, model, effort) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                entered.set()
+                self.assertTrue(release.wait(5.0))
+            return original_apply(session, model, effort)
+
+        conversation.apply_model = blocked_apply  # type: ignore[method-assign]
+        result: dict = {}
+
+        def run_recovery() -> None:
+            try:
+                result["outcome"] = conversation.run(
+                    messages=[
+                        {"role": "user", "content": "earlier"},
+                        {"role": "assistant", "content": "stale answer"},
+                    ],
+                    tools=[],
+                    model="gemini-3.8-flash",
+                    effort="high",
+                    timeout=30.0,
+                )
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                result["error"] = exc
+
+        thread = threading.Thread(target=run_recovery, daemon=True)
+        thread.start()
+        self.assertTrue(entered.wait(5.0))
+        conversation.cancel()
+        release.set()
+        thread.join(timeout=10.0)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn("outcome", result)
+        self.assertIsInstance(result.get("error"), AcpTimeout)
+        calls_log = methods.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("session/prompt", calls_log)
+        # The cancelled recovery must not leave an unseeded replacement record:
+        # the next conversation rebuilds from the snapshot history.
+        self.assertIsNone(
+            conversation.store.load(conversation.profile, conversation.record_key)
+        )
+        self.set_env(FAKE_AGY_ECHO_PROMPT="1")
+        resumed = self.conversation(key="recover-cancel")
+        echoed = resumed.run(
+            messages=[
+                {"role": "user", "content": "HISTORY-MARKER-123"},
+                {"role": "assistant", "content": "stale answer"},
+                {"role": "user", "content": "new question after resume"},
+            ],
+            tools=[],
+            model="gemini-3.8-flash",
+            effort="high",
+            timeout=30.0,
+        )
+        self.assertIn("HISTORY-MARKER-123", echoed["text"])
+        self.assertIn("new question after resume", echoed["text"])
+
+    def test_cancel_during_initial_model_selection_leaves_no_unseeded_record(self) -> None:
+        import threading
+        from pathlib import Path
+
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+
+        methods = Path(self._home.name) / "first-select-cancel.log"
+        self.set_env(FAKE_AGY_TEXT="ok", FAKE_AGY_METHOD_LOG=str(methods))
+        conversation = self.conversation(key="first-select-cancel")
+        original_apply = conversation.apply_model
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked_apply(session, model, effort) -> None:
+            entered.set()
+            self.assertTrue(release.wait(5.0))
+            return original_apply(session, model, effort)
+
+        conversation.apply_model = blocked_apply  # type: ignore[method-assign]
+        result: dict = {}
+
+        def run_first() -> None:
+            try:
+                result["outcome"] = conversation.run(
+                    messages=[
+                        {"role": "user", "content": "PRIOR-HISTORY-456"},
+                        {"role": "assistant", "content": "prior answer"},
+                        {"role": "user", "content": "current question"},
+                    ],
+                    tools=[],
+                    model="gemini-3.8-flash",
+                    effort="high",
+                    timeout=30.0,
+                )
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                result["error"] = exc
+
+        thread = threading.Thread(target=run_first, daemon=True)
+        thread.start()
+        self.assertTrue(entered.wait(5.0))
+        conversation.cancel()
+        release.set()
+        thread.join(timeout=10.0)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn("outcome", result)
+        self.assertIsInstance(result.get("error"), AcpTimeout)
+        calls_log = methods.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("session/prompt", calls_log)
+        self.assertIsNone(
+            conversation.store.load(conversation.profile, conversation.record_key)
+        )
+
+        self.set_env(FAKE_AGY_ECHO_PROMPT="1")
+        resumed = self.conversation(key="first-select-cancel")
+        echoed = resumed.run(
+            messages=[
+                {"role": "user", "content": "PRIOR-HISTORY-456"},
+                {"role": "assistant", "content": "prior answer"},
+                {"role": "user", "content": "current question"},
+            ],
+            tools=[],
+            model="gemini-3.8-flash",
+            effort="high",
+            timeout=30.0,
+        )
+        self.assertIn("PRIOR-HISTORY-456", echoed["text"])
+        self.assertIn("current question", echoed["text"])
+
+    def test_large_current_prompt_does_not_displace_cold_history_snapshot(self) -> None:
+        self.set_env(FAKE_AGY_ECHO_PROMPT="1")
+        conversation = self.conversation(key="cold-large-prompt")
+        huge = "HUGE-CURRENT-" + ("x" * 80000)
+        outcome = conversation.run(
+            messages=[
+                {"role": "user", "content": "KEEP-PRIOR-HISTORY-789"},
+                {"role": "assistant", "content": "prior answer"},
+                {"role": "user", "content": huge},
+            ],
+            tools=[],
+            model="gemini-3.8-flash",
+            effort="high",
+            timeout=30.0,
+        )
+        self.assertIn("KEEP-PRIOR-HISTORY-789", outcome["text"])
+        self.assertIn("HUGE-CURRENT-", outcome["text"])
+
+    def test_transient_resume_closure_preserves_the_session_record(self) -> None:
+        from agy_bridge_plugin.acp.session import AcpSession
+        from agy_bridge_plugin.acp.transport import AcpClosed
+
+        self.set_env(FAKE_AGY_TEXT="ok")
+        conversation = self.conversation(key="transient-load")
+        first = conversation.run(
+            messages=[{"role": "user", "content": "save record"}],
+            tools=[],
+            model="gemini-4-neon",
+            effort="medium",
+            timeout=30.0,
+        )
+        self.assertEqual(first["finish_reason"], "stop")
+        record = conversation.store.load(conversation.profile, conversation.record_key)
+        self.assertIsNotNone(record)
+        conversation.session = None
+        with mock.patch.object(
+            AcpSession, "load", side_effect=AcpClosed("child died during load")
+        ):
+            with self.assertRaises(AcpClosed):
+                conversation.ensure_session()
+        again = conversation.store.load(conversation.profile, conversation.record_key)
+        self.assertIsNotNone(again)
+        self.assertEqual(again.native_session_id, record.native_session_id)
 
 
 class ServerUpdateReapplyTest(_AgyFixture):

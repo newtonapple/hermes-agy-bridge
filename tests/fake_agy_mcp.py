@@ -58,6 +58,7 @@ class McpServer(Server):
         method = message.get("method")
         params = message.get("params") or {}
         if method == "session/new":
+            self._log_method(method)
             self._remember_servers(params)
             result(
                 message.get("id"),
@@ -74,6 +75,7 @@ class McpServer(Server):
                 # Same missing-session answer as the plain fake (see fake_agy).
                 super().handle(message)
                 return
+            self._log_method(method)
             self._remember_servers(params)
             result(
                 message.get("id"),
@@ -84,6 +86,7 @@ class McpServer(Server):
             )
             return
         if method == "session/prompt":
+            self._log_method(method)
             self.pending_prompt = str(message.get("id"))
             threading.Thread(target=self.run_mcp_turn, args=(message.get("id"), params), daemon=True).start()
             return

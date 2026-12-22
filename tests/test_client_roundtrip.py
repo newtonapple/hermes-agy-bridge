@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from . import ROOT
 
@@ -136,6 +137,7 @@ class ClientRoundTripTest(unittest.TestCase):
             "FAKE_AGY_NATIVE_OUTPUT",
             "FAKE_AGY_NATIVE_TOOL_IN_PROGRESS",
             "FAKE_AGY_MCP_DELAY",
+            "FAKE_AGY_METHOD_LOG",
         ):
             os.environ.pop(name, None)
 
@@ -941,6 +943,257 @@ class ClientRoundTripTest(unittest.TestCase):
             self.assertIsNotNone(conversation)
             _REGISTRY.evict(key)
         self.assertEqual(len([key for key in _REGISTRY._key_locks if key.startswith("aux:")]), 0)
+
+    def test_cancel_during_resume_prevents_prompt_submission(self) -> None:
+        from pathlib import Path
+
+        from agy_bridge_plugin.acp.session import AcpSession
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+
+        methods = Path(self.tmp.name) / "methods.log"
+        os.environ["HERMES_SESSION_KEY"] = "cancel-during-resume"
+        os.environ["FAKE_AGY_METHOD_LOG"] = str(methods)
+        try:
+            client = self._client()
+            first = client.chat.completions.create(
+                model="gemini-4-neon",
+                messages=[{"role": "user", "content": "seed session"}],
+                stream=False,
+            )
+            self.assertEqual(first.choices[0].finish_reason, "stop")
+            self._drop_the_warm_session()
+            methods.write_text("", encoding="utf-8")
+
+            entered = threading.Event()
+            release = threading.Event()
+            result: dict = {}
+            real_load = AcpSession.load
+
+            def blocking_load(cls, *args, **kwargs):
+                entered.set()
+                self.assertTrue(release.wait(5.0))
+                return real_load(*args, **kwargs)
+
+            def run_resumed() -> None:
+                try:
+                    result["response"] = client.chat.completions.create(
+                        model="gemini-3.8-flash",
+                        reasoning_effort="high",
+                        messages=[{"role": "user", "content": "resume now"}],
+                        stream=False,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    result["error"] = exc
+
+            with mock.patch.object(AcpSession, "load", classmethod(blocking_load)):
+                thread = threading.Thread(target=run_resumed, daemon=True)
+                thread.start()
+                self.assertTrue(entered.wait(5.0))
+                client.cancel()
+                release.set()
+                thread.join(timeout=10.0)
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn("response", result)
+            self.assertIsInstance(result.get("error"), AcpTimeout)
+            calls = methods.read_text(encoding="utf-8").splitlines()
+            self.assertIn("session/load", calls)
+            self.assertNotIn("session/prompt", calls)
+        finally:
+            for name in ("HERMES_SESSION_KEY", "FAKE_AGY_METHOD_LOG"):
+                os.environ.pop(name, None)
+
+    def test_cancel_during_acquisition_aborts_before_dispatch(self) -> None:
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+
+        os.environ["HERMES_SESSION_KEY"] = "cancel-during-acquisition"
+        try:
+            client = self._client()
+            entered = threading.Event()
+            release = threading.Event()
+            real_conversation = client._conversation
+            result: dict = {}
+
+            def blocking_conversation(messages, *, ephemeral_key=""):
+                entered.set()
+                self.assertTrue(release.wait(5.0))
+                return real_conversation(messages, ephemeral_key=ephemeral_key)
+
+            def run_request() -> None:
+                try:
+                    result["response"] = client.chat.completions.create(
+                        model="gemini-4-neon",
+                        messages=[{"role": "user", "content": "acquisition wait"}],
+                        stream=False,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    result["error"] = exc
+
+            with mock.patch.object(client, "_conversation", side_effect=blocking_conversation):
+                thread = threading.Thread(target=run_request, daemon=True)
+                thread.start()
+                self.assertTrue(entered.wait(5.0))
+                client.cancel()
+                release.set()
+                thread.join(timeout=10.0)
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn("response", result)
+            self.assertIsInstance(result.get("error"), AcpTimeout)
+        finally:
+            os.environ.pop("HERMES_SESSION_KEY", None)
+
+    def test_cancelled_stale_acquisition_does_not_cancel_newer_same_key_request(self) -> None:
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+
+        os.environ["HERMES_SESSION_KEY"] = "stale-acquisition-replacement"
+        try:
+            client = self._client()
+            entered = threading.Event()
+            release = threading.Event()
+            real_conversation = client._conversation
+            first: dict = {}
+            second: dict = {}
+            blocking_enabled = {"on": True}
+
+            def blocking_conversation(messages, *, ephemeral_key=""):
+                if blocking_enabled["on"]:
+                    blocking_enabled["on"] = False
+                    entered.set()
+                    self.assertTrue(release.wait(5.0))
+                return real_conversation(messages, ephemeral_key=ephemeral_key)
+
+            def run_first() -> None:
+                try:
+                    first["response"] = client.chat.completions.create(
+                        model="gemini-4-neon",
+                        messages=[{"role": "user", "content": "stale acquisition"}],
+                        stream=False,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    first["error"] = exc
+
+            def run_second() -> None:
+                try:
+                    second["response"] = client.chat.completions.create(
+                        model="gemini-3.8-flash",
+                        reasoning_effort="high",
+                        messages=[{"role": "user", "content": "newer replacement"}],
+                        stream=False,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    second["error"] = exc
+
+            with mock.patch.object(client, "_conversation", side_effect=blocking_conversation):
+                thread_a = threading.Thread(target=run_first, daemon=True)
+                thread_a.start()
+                self.assertTrue(entered.wait(5.0))
+                client.cancel()
+                os.environ["FAKE_AGY_TEXT"] = "slow replacement"
+                os.environ["FAKE_AGY_CHUNKS"] = "2"
+                os.environ["FAKE_AGY_DELAY"] = "0.4"
+                thread_b = threading.Thread(target=run_second, daemon=True)
+                thread_b.start()
+                deadline = time.monotonic() + 10.0
+                active_b = None
+                while time.monotonic() < deadline:
+                    for conversation in self._registry_conversations():
+                        if conversation.prompt is not None and not conversation.retired:
+                            active_b = conversation
+                            break
+                    if active_b is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(active_b, "replacement prompt did not start")
+                release.set()
+                thread_a.join(timeout=10.0)
+                self.assertFalse(thread_a.is_alive())
+                # A's stale completion must not retire or cancel B's live turn.
+                self.assertFalse(active_b.retired)
+                try:
+                    thread_b.join(timeout=10.0)
+                finally:
+                    for name in ("FAKE_AGY_TEXT", "FAKE_AGY_CHUNKS", "FAKE_AGY_DELAY"):
+                        os.environ.pop(name, None)
+                self.assertFalse(thread_b.is_alive())
+            self.assertFalse(thread_a.is_alive())
+            self.assertFalse(thread_b.is_alive())
+            self.assertNotIn("response", first)
+            self.assertIsInstance(first.get("error"), AcpTimeout)
+            self.assertNotIn("error", second)
+            self.assertEqual(second["response"].choices[0].finish_reason, "stop")
+        finally:
+            os.environ.pop("HERMES_SESSION_KEY", None)
+
+    def test_queued_same_key_request_is_cancelled_with_the_active_turn(self) -> None:
+        from agy_bridge_plugin.acp.transport import AcpTimeout
+
+        os.environ["HERMES_SESSION_KEY"] = "queued-cancel-same-key"
+        os.environ["FAKE_AGY_TEXT"] = "q" * 200
+        os.environ["FAKE_AGY_CHUNKS"] = "20"
+        os.environ["FAKE_AGY_DELAY"] = "0.2"
+        try:
+            client = self._client()
+            first: dict = {}
+            second: dict = {}
+
+            def run_first() -> None:
+                try:
+                    first["response"] = client.chat.completions.create(
+                        model="gemini-4-neon",
+                        messages=[{"role": "user", "content": "active first"}],
+                        stream=False,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    first["error"] = exc
+
+            def run_second() -> None:
+                try:
+                    second["response"] = client.chat.completions.create(
+                        model="gemini-3.8-flash",
+                        messages=[{"role": "user", "content": "queued second"}],
+                        stream=False,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    second["error"] = exc
+
+            thread_a = threading.Thread(target=run_first, daemon=True)
+            thread_a.start()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                conversations = self._registry_conversations()
+                if conversations and conversations[0].prompt is not None:
+                    break
+                time.sleep(0.02)
+            thread_b = threading.Thread(target=run_second, daemon=True)
+            thread_b.start()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                with client._inflight_lock:
+                    if sum(client._inflight.values()) >= 2:
+                        break
+                time.sleep(0.02)
+            with client._inflight_lock:
+                self.assertGreaterEqual(sum(client._inflight.values()), 2)
+            client.cancel()
+            for thread in (thread_a, thread_b):
+                thread.join(timeout=10.0)
+                self.assertFalse(thread.is_alive())
+            self.assertNotIn("response", first)
+            self.assertNotIn("response", second)
+            self.assertIsInstance(first.get("error"), AcpTimeout)
+            self.assertIsInstance(second.get("error"), AcpTimeout)
+        finally:
+            for name in (
+                "HERMES_SESSION_KEY",
+                "FAKE_AGY_TEXT",
+                "FAKE_AGY_CHUNKS",
+                "FAKE_AGY_DELAY",
+            ):
+                os.environ.pop(name, None)
+
+    def _registry_conversations(self):
+        from agy_bridge_plugin.client import _REGISTRY
+
+        return _REGISTRY.snapshot()
 
     def test_stall_watchdog_aborts_a_silent_turn(self) -> None:
         from agy_bridge_plugin.acp.transport import AcpTimeout

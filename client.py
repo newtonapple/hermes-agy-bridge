@@ -644,6 +644,10 @@ class Conversation:
                 self._seed_available_models(session)
                 self._restore_resume_selection(session, record)
                 self.telemetry.emit("session_resumed")
+            except (AcpClosed, AcpTimeout):
+                # Transport failure/timeout is not proof the native session is
+                # gone: keep the durable record so the next retry can load it.
+                raise
             except AcpError as exc:
                 self.telemetry.emit("session_resume_failed", code=getattr(exc, "code", 0))
                 if self.persist:
@@ -926,10 +930,36 @@ class Conversation:
             return False
         return bool(_render_text(last.get("content")).strip())
 
+    @staticmethod
+    def _history_before_latest_user(messages: list[dict]) -> list[dict]:
+        """Transcript strictly before the newest user turn (or all messages)."""
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if isinstance(message, dict) and str(message.get("role") or "").strip().lower() == "user":
+                return messages[:index]
+        return list(messages)
+
+    @staticmethod
+    def _has_prior_dialogue(messages: list[dict]) -> bool:
+        """True when the transcript before its newest user turn holds any dialogue."""
+        newest_user_seen = False
+        for message in reversed(messages):
+            if not isinstance(message, dict):
+                continue
+            role = str(message.get("role") or "").strip().lower()
+            if role not in {"user", "assistant", "tool"}:
+                continue
+            if not newest_user_seen and role == "user":
+                newest_user_seen = True
+                continue
+            return True
+        return False
+
     def _continue_turn(self, session: AcpSession, timeout: float) -> dict[str, Any]:
         self._native_tools_active.clear()
-        self.prompt = session.prompt(
-            [{"type": "text", "text": "Continue from where you left off and give the final answer."}]
+        self.prompt = self._submit_prompt(
+            session,
+            [{"type": "text", "text": "Continue from where you left off and give the final answer."}],
         )
         self.prompt_started_at = time.monotonic()
         self.turn_count += 1
@@ -982,22 +1012,30 @@ class Conversation:
             self.store.delete(self.profile, self.record_key)
         return self.ensure_session(preserve_occupancy=preserve_occupancy)
 
-    def _recover(self, messages: list[dict], text: str) -> Turn:
+    def _recover(
+        self, messages: list[dict], text: str, *, model: str = "", effort: str = ""
+    ) -> Turn:
         """Rebuild the native session and seed it with a bounded snapshot.
 
         No image rides a recovery: a snapshot is text-only history, and an image
         from an earlier turn is a picture agy already answered. The last native
         occupancy survives the rotation: the next fallback usage still anchors
-        Hermes' estimate on it until agy reports a fresh reading.
+        Hermes' estimate on it until agy reports a fresh reading. The requested
+        model and effort are reapplied to the replacement session before the
+        snapshot prompt is sent.
         """
         snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
         session = self._new_session(preserve_occupancy=True)
+        bypass = _hermes_approval_bypass(self.hermes_session_key)
+        self._sync_agy_mode(session, bypass)
+        if model:
+            self.apply_model(session, model, effort)
         self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
         blocks = self._seed_blocks(messages, text)
         if snapshot:
             blocks.append({"type": "text", "text": snapshot})
         self._native_tools_active.clear()
-        self.prompt = session.prompt(blocks)
+        self.prompt = self._submit_prompt(session, blocks, protect_history=True)
         self._claim_compaction_seed(messages)
         self.prompt_started_at = time.monotonic()
         return self.prompt
@@ -1033,7 +1071,7 @@ class Conversation:
         if snapshot:
             blocks.append({"type": "text", "text": snapshot})
         self._native_tools_active.clear()
-        self.prompt = session.prompt(blocks)
+        self.prompt = self._submit_prompt(session, blocks, protect_history=True)
         self._claim_compaction_seed(messages)
         self.prompt_started_at = time.monotonic()
         self.session_fresh = False
@@ -1064,6 +1102,9 @@ class Conversation:
         timeout: float,
     ) -> dict[str, Any]:
         with self.lock:
+            if self.cancel_requested:
+                self._abort_turn_state("turn cancelled")
+                raise AcpTimeout("agy turn cancelled before completion")
             if self.retired:
                 raise _ConversationRetired("agy conversation retired")
             self._begin_pool_turn()
@@ -1106,6 +1147,8 @@ class Conversation:
         self._sync_agy_mode(session, bypass)
         self.apply_model(session, model, effort)
         if self.retired or self.cancel_requested:
+            if self.session_fresh:
+                self._discard_unseeded_record()
             self._abort_turn_state("turn cancelled")
             raise AcpTimeout("agy turn cancelled before completion")
 
@@ -1150,9 +1193,9 @@ class Conversation:
                     if action.kind == "resolve_tool"
                     else latest_user_text(messages)
                 )
-                turn = self._recover(messages, late_text)
+                turn = self._recover(messages, late_text, model=model, effort=effort)
         elif action.kind == "recover":
-            turn = self._recover(messages, self._spill_text(action.text))
+            turn = self._recover(messages, self._spill_text(action.text), model=model, effort=effort)
         else:
             # The newest user message is the only image source: a transcript
             # replay would make agy re-read a picture it already answered.
@@ -1179,11 +1222,19 @@ class Conversation:
                 except AcpError:
                     pass
                 self.prompt = None
-            if new_summary and self.persist and not had_session and self.session_fresh:
-                # A cold persistent session seeded from the compacted
-                # transcript: this one fresh native session is the seed, so
-                # snapshot it once instead of rotating to a second session.
-                self.needs_snapshot = True
+            history_before_latest: list[dict] | None = None
+            if self.persist and not had_session and self.session_fresh:
+                if new_summary:
+                    # A cold persistent session seeded from a compacted summary:
+                    # this one fresh native session is the seed.
+                    self.needs_snapshot = True
+                elif self._has_prior_dialogue(messages):
+                    # Ordinary history restored without a native record: seed a
+                    # bounded snapshot of the prior dialogue, excluding the
+                    # current user message sent separately so a large prompt
+                    # cannot displace the history it belongs to.
+                    self.needs_snapshot = True
+                    history_before_latest = self._history_before_latest_user(messages)
             if rotate_fingerprint:
                 # Hermes compacted its transcript. The old native session
                 # still holds the pre-compaction history, so continuing it
@@ -1208,16 +1259,26 @@ class Conversation:
                     if fresh
                     else [*images, *text_block]
                 )
+                protect_history = bool(self.needs_snapshot)
                 if self.needs_snapshot:
                     # The native session was unrecoverable: seed this fresh
                     # session with a bounded snapshot, never the full transcript.
-                    snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
+                    snapshot_source = (
+                        history_before_latest
+                        if history_before_latest is not None
+                        else messages
+                    )
+                    snapshot = render_snapshot(
+                        snapshot_source, max_bytes=self.config.max_snapshot_bytes
+                    )
                     self.needs_snapshot = False
                     self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
                     if snapshot:
                         blocks.append({"type": "text", "text": snapshot})
                 self._native_tools_active.clear()
-                self.prompt = session.prompt(blocks)
+                self.prompt = self._submit_prompt(
+                    session, blocks, protect_history=protect_history
+                )
                 self._claim_compaction_seed(messages)
                 self.prompt_started_at = time.monotonic()
                 self.turn_count += 1
@@ -1411,6 +1472,27 @@ class Conversation:
                 prompt.cancel()
             except Exception:  # noqa: BLE001 - cancel must not raise
                 pass
+
+    def _raise_if_cancelled_before_prompt(self) -> None:
+        if self.cancel_requested or self.retired:
+            self._abort_turn_state("turn cancelled")
+            raise AcpTimeout("agy turn cancelled before completion")
+
+    def _discard_unseeded_record(self) -> None:
+        if self.persist and self.record_key:
+            self.store.delete(self.profile, self.record_key)
+        self.compaction_fingerprint = ""
+
+    def _submit_prompt(
+        self, session: AcpSession, blocks: list[dict], *, protect_history: bool = False
+    ) -> Turn:
+        try:
+            self._raise_if_cancelled_before_prompt()
+            return session.prompt(blocks)
+        except BaseException:
+            if protect_history:
+                self._discard_unseeded_record()
+            raise
 
     def _abort_turn_state(self, reason: str) -> None:
         """Clear everything a failed/cancelled/stalled turn may have left."""
@@ -1699,6 +1781,9 @@ class AgyClient:
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=_DualModeCompletionCreate(self)))
         self.is_closed = False
         self._keys: set[str] = set()
+        self._inflight: dict[Conversation, int] = {}
+        self._inflight_lock = threading.Lock()
+        self._cancel_generation = 0
 
     def _conversation(self, messages: list[dict], *, ephemeral_key: str = "") -> Conversation | None:
         key = ephemeral_key or conversation_key(messages, self.cwd)
@@ -1748,6 +1833,8 @@ class AgyClient:
         )
         try:
             outcome = None
+            with self._inflight_lock:
+                cancel_generation = self._cancel_generation
             for attempt in range(2):
                 conversation = self._conversation(request_messages, ephemeral_key=ephemeral_key)
                 if conversation is None:
@@ -1757,23 +1844,41 @@ class AgyClient:
                     # native session has none of it: seed the bounded snapshot once
                     # so the review can read the session it was spawned for.
                     conversation.needs_snapshot = True
+                with self._inflight_lock:
+                    cancelled = self._cancel_generation != cancel_generation
+                    if not cancelled:
+                        self._inflight[conversation] = self._inflight.get(conversation, 0) + 1
+                if cancelled:
+                    raise AcpTimeout("agy turn cancelled before completion")
                 try:
-                    outcome = conversation.run(
-                        messages=request_messages,
-                        tools=request_tools,
-                        model=request_model,
-                        effort=effort,
-                        timeout=request_timeout,
-                    )
-                    break
-                except _ConversationRetired:
-                    _REGISTRY.evict(conversation.key, conversation)
-                    if attempt == 0:
-                        continue
-                    raise
-                except (AcpClosed, AcpTimeout):
-                    _REGISTRY.evict(conversation.key, conversation)
-                    raise
+                    try:
+                        outcome = conversation.run(
+                            messages=request_messages,
+                            tools=request_tools,
+                            model=request_model,
+                            effort=effort,
+                            timeout=request_timeout,
+                        )
+                        break
+                    except _ConversationRetired:
+                        _REGISTRY.evict(conversation.key, conversation)
+                        with self._inflight_lock:
+                            cancelled = self._cancel_generation != cancel_generation
+                        if attempt == 0 and not cancelled:
+                            continue
+                        if cancelled:
+                            raise AcpTimeout("agy turn cancelled before completion")
+                        raise
+                    except (AcpClosed, AcpTimeout):
+                        _REGISTRY.evict(conversation.key, conversation)
+                        raise
+                finally:
+                    with self._inflight_lock:
+                        count = self._inflight.get(conversation, 0) - 1
+                        if count > 0:
+                            self._inflight[conversation] = count
+                        else:
+                            self._inflight.pop(conversation, None)
             if outcome is None:
                 raise AcpError("agy bridge: no conversation outcome")
             usage = outcome.get("usage") or {}
@@ -1823,10 +1928,21 @@ class AgyClient:
         self.is_closed = True
 
     def cancel(self) -> None:
-        for key in list(self._keys):
-            conversation = _REGISTRY.get_by_key(key)
-            if conversation is None:
-                continue
-            prompt = conversation.prompt
-            if (prompt is not None and not prompt.done) or conversation.calls.pending():
-                conversation.cancel()
+        targets: list[Conversation] = []
+        with self._inflight_lock:
+            self._cancel_generation += 1
+            seen: set[int] = set()
+            for conversation in self._inflight:
+                if id(conversation) not in seen:
+                    seen.add(id(conversation))
+                    targets.append(conversation)
+            for key in list(self._keys):
+                conversation = _REGISTRY.get_by_key(key)
+                if conversation is None or id(conversation) in seen:
+                    continue
+                seen.add(id(conversation))
+                prompt = conversation.prompt
+                if (prompt is not None and not prompt.done) or conversation.calls.pending():
+                    targets.append(conversation)
+        for conversation in targets:
+            conversation.cancel()
