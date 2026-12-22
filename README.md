@@ -201,6 +201,11 @@ capability is unavailable. This is the same proxy rule as the Pi bridge's
 `tool_search` tools (`PI_BUILTIN_MCP_PATHS`) behind the pair instead of
 declaring them eagerly.
 
+Direct tools are advertised with `_meta.antigravity/alwaysLoad` so their
+schemas stay eager; argument aliases such as `path` for `file_path` are
+normalized when unambiguous, and missing required arguments return an error
+with the tool signature instead of parking a doomed call.
+
 A tool that is still running after `bridge_escalate_after` seconds (120 by
 default) answers `STILL RUNNING` with a call id instead of failing. Most tool
 calls finish inside that window, so they keep the direct path with no extra

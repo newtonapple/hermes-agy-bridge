@@ -456,6 +456,45 @@ class NativeOccupancyTest(_FakeConversationTest):
         self.assertEqual(outcome["usage"]["prompt_tokens"], 0)
         self.assertEqual(outcome["usage"]["initial_prompt_tokens"], 1234)
 
+    def test_a_failed_completed_turn_clears_the_active_prompt(self) -> None:
+        from types import SimpleNamespace
+
+        from agy_bridge_plugin.acp.transport import AcpError
+
+        conversation = self.conversation(key="failed-completed-turn")
+        conversation.ensure_session()
+        turn = SimpleNamespace(done=True, wait=mock.Mock(side_effect=AcpError("boom")))
+        conversation.prompt = turn
+        with self.assertRaises(AcpError):
+            conversation._await_turn(turn, timeout=5.0)
+        self.assertIsNone(conversation.prompt)
+        self.assertFalse(conversation.is_active())
+
+    def test_cancelled_parked_prompt_becomes_inactive_and_reaps(self) -> None:
+        from types import SimpleNamespace
+
+        conversation = self.conversation(key="cancelled-parked-prompt")
+        conversation.ensure_session()
+        prompt = SimpleNamespace(done=False)
+        conversation.prompt = prompt
+        conversation.calls.park("render_widget", {})
+        self.assertTrue(conversation.is_active())
+        # A client cancel abandons parked calls and the cancelled prompt settles.
+        conversation._abandon_calls("turn cancelled")
+        prompt.done = True
+        self.assertFalse(conversation.is_active())
+        conversation.pool._entries[conversation.pool_key].last_used = 0.0
+        self.assertEqual(conversation.pool.reap_idle(now=61.0), 1)
+        self.assertEqual(len(conversation.pool), 0)
+
+    def test_unresolved_bridge_calls_keep_the_conversation_active(self) -> None:
+        conversation = self.conversation(key="active-parked-call")
+        conversation.ensure_session()
+        parked = conversation.calls.park("render_widget", {})
+        self.assertTrue(conversation.is_active())
+        conversation.calls.abandon(parked.call_id, "test cleanup")
+        self.assertFalse(conversation.is_active())
+
     def test_an_unusable_image_reply_keeps_the_anchor_without_billing(self) -> None:
         from agy_bridge_plugin.client import UNUSABLE_IMAGE_REPLY
 

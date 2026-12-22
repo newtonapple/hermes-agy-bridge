@@ -289,7 +289,11 @@ class BridgeServer:
                 f"unknown Hermes tool {name}; find tools with hermes_tool_search",
                 is_error=True,
             )
-        return self._park_and_wait(name, args)
+        try:
+            prepared = catalog.prepare_call_arguments(name, args)
+        except ValueError as exc:
+            return text_result(str(exc), is_error=True)
+        return self._park_and_wait(name, prepared)
 
     def _meta_read(self, catalog: Catalog, name: str, args: dict) -> dict:
         """Search and info are answered here: they read the catalog, not Hermes."""

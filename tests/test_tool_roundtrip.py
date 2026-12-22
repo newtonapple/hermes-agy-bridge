@@ -988,6 +988,71 @@ class ToolRoundTripTest(unittest.TestCase):
         finally:
             self.server.close()
 
+    def test_direct_call_validates_required_and_normalizes_aliases(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "note": {"type": ["string", "null"]},
+            },
+            "required": ["file_path"],
+        }
+        tool = {
+            "type": "function",
+            "function": {"name": "read_file", "description": "Read", "parameters": schema},
+        }
+        try:
+            self.server.set_catalog(Catalog([tool], direct_names=("read_file",)))
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {"method": "tools/call", "params": {"name": "read_file", "arguments": {}}},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(response["result"]["isError"])
+            self.assertIn(
+                "missing required argument file_path for read_file(file_path: string, note?: string|null)",
+                _text(response["result"]),
+            )
+            self.assertEqual(self.calls.pending(), [])
+
+            status, response = _rpc(
+                self.url,
+                self.token,
+                {
+                    "method": "tools/call",
+                    "params": {
+                        "name": META_CALL,
+                        "arguments": {
+                            "name": "read_file",
+                            "arguments_json": "{}",
+                        },
+                    },
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(response["result"]["isError"])
+            self.assertIn(
+                "missing required argument file_path for read_file(file_path: string, note?: string|null)",
+                _text(response["result"]),
+            )
+            self.assertEqual(self.calls.pending(), [])
+
+            thread, box = self.call_async(
+                {
+                    "method": "tools/call",
+                    "params": {"name": "read_file", "arguments": {"path": "/tmp/x"}},
+                }
+            )
+            call = self.await_parked()[0]
+            self.assertEqual(call.tool_name, "read_file")
+            self.assertEqual(call.arguments, {"file_path": "/tmp/x"})
+            self.calls.resolve(call.call_id, _mcp("file body"))
+            thread.join(timeout=10)
+            self.assertEqual(_text(box["response"]["result"]), "file body")
+        finally:
+            self.server.close()
+
     def test_meta_search_and_info_are_answered_in_process(self) -> None:
         try:
             status, response = _rpc(

@@ -19,6 +19,43 @@ NotificationHandler = Callable[[Json], None]
 RequestHandler = Callable[[Json], Any]
 
 
+LOOPBACK_NO_PROXY = ("localhost", "127.0.0.1", "::1")
+
+
+def with_loopback_no_proxy(base_env: dict[str, str]) -> dict[str, str]:
+    """Return a copy of ``base_env`` with loopback hosts in NO_PROXY/no_proxy.
+
+    agy reaches the bridge over 127.0.0.1 HTTP. An inherited proxy setting can
+    route that loopback request off-box and stall the tool bridge, so merge
+    every existing NO_PROXY spelling and always include the loopback hosts.
+    """
+    entries: list[str] = []
+    seen: set[str] = set()
+    for key, value in base_env.items():
+        if key.lower() != "no_proxy" or not isinstance(value, str):
+            continue
+        for raw in value.split(","):
+            entry = raw.strip()
+            if not entry:
+                continue
+            folded = entry.lower()
+            if folded in seen:
+                continue
+            entries.append(entry)
+            seen.add(folded)
+    for host in LOOPBACK_NO_PROXY:
+        folded = host.lower()
+        if folded in seen:
+            continue
+        entries.append(host)
+        seen.add(folded)
+    merged = ",".join(entries)
+    output = {key: value for key, value in base_env.items() if key.lower() != "no_proxy"}
+    output["NO_PROXY"] = merged
+    output["no_proxy"] = merged
+    return output
+
+
 def _child_env() -> dict[str, str]:
     """Hermes' child-env policy when available; never mutate os.environ."""
     try:
@@ -35,7 +72,7 @@ def _child_env() -> dict[str, str]:
         pass
     env.setdefault("HOME", os.path.expanduser("~"))
     env.setdefault("NO_COLOR", "1")
-    return env
+    return with_loopback_no_proxy(env)
 
 
 class AcpError(RuntimeError):
@@ -120,12 +157,16 @@ class AcpTransport:
 
     # ── lifecycle ────────────────────────────────────────────────
 
+    def _spawn_env(self) -> dict[str, str]:
+        """Environment for the child with loopback proxy bypass applied."""
+        return with_loopback_no_proxy(self._env) if self._env is not None else _child_env()
+
     def start(self) -> "AcpTransport":
         if self._proc is not None:
             return self
         # Keep the official runtime's HOME/credential discovery untouched while
         # stripping bot/GitHub/infra secrets Hermes never hands to a model child.
-        env = dict(self._env) if self._env is not None else _child_env()
+        env = self._spawn_env()
         try:
             self._proc = subprocess.Popen(
                 [self.command, *self.args],

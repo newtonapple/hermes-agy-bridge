@@ -35,6 +35,20 @@ class FakeTransport:
         self.closed = True
 
 
+class BlockingCloseTransport(FakeTransport):
+    """A fake whose close() blocks until the test releases it."""
+
+    def __init__(self, command: str, args: list[str], cwd: str) -> None:
+        super().__init__(command, args, cwd)
+        self.close_started = threading.Event()
+        self.release_close = threading.Event()
+
+    def close(self) -> None:
+        self.close_started.set()
+        self.release_close.wait(timeout=5.0)
+        super().close()
+
+
 class ReentrantTransport(FakeTransport):
     """A fake whose ``close()`` calls back into the pool.
 
@@ -140,6 +154,152 @@ class ProcessPoolTest(unittest.TestCase):
         self.assertEqual(pool.reap_idle(), 0)
         self.assertFalse(transport.closed)
         self.assertEqual(len(pool), 1)
+
+    def test_get_replacement_preserves_active_pin(self) -> None:
+        pool = self.make_pool(idle_ttl=0.0)
+        transport = pool.acquire("a", self.cwd)
+        transport.alive = False
+        replacement = pool.get("a", self.cwd)
+        self.assertIsNot(replacement, transport)
+        self.assertEqual(pool._entries["a"].pinned, 1)
+        time.sleep(0.01)
+        self.assertEqual(pool.reap_idle(), 0)
+        self.assertFalse(replacement.closed)
+        pool.release_pin("a")
+        time.sleep(0.01)
+        self.assertEqual(pool.reap_idle(), 1)
+        self.assertTrue(replacement.closed)
+
+    def test_acquire_pins_entry_from_reaper(self) -> None:
+        pool = self.make_pool(idle_ttl=0.0)
+        transport = pool.acquire("a", self.cwd)
+        time.sleep(0.01)
+        self.assertEqual(pool.reap_idle(), 0)
+        self.assertFalse(transport.closed)
+        pool.release_pin("a")
+        time.sleep(0.01)
+        self.assertEqual(pool.reap_idle(), 1)
+        self.assertTrue(transport.closed)
+
+    def test_acquire_replaces_entry_while_reaper_close_is_blocked(self) -> None:
+        created: list[FakeTransport] = []
+
+        def factory(command: str, args: list[str], cwd: str) -> FakeTransport:
+            if not created:
+                transport: FakeTransport = BlockingCloseTransport(command, args, cwd)
+            else:
+                transport = FakeTransport(command, args, cwd)
+            created.append(transport)
+            return transport
+
+        pool = ProcessPool("agy", ["acp", "--stdio"], idle_ttl=0.0, transport_factory=factory)
+        first = pool.get("a", self.cwd)
+        second = pool.get("b", self.cwd)
+        time.sleep(0.01)
+        reaped: list[int] = []
+        thread = threading.Thread(target=lambda: reaped.append(pool.reap_idle()), daemon=True)
+        thread.start()
+        self.assertTrue(first.close_started.wait(timeout=5.0), "reaper did not reach first close")
+        # Both entries are removed from the pool, but the reaper is still
+        # blocked closing the first one. A turn on the second key must get a
+        # fresh pinned transport, never the stale one about to be closed.
+        replacement = pool.acquire("b", self.cwd)
+        self.assertIsNot(replacement, second)
+        self.assertTrue(replacement.alive)
+        first.release_close.set()
+        thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(first.closed)
+        self.assertTrue(second.closed)
+        self.assertFalse(replacement.closed)
+        self.assertEqual(reaped, [2])
+        pool.release_pin("b")
+        self.assertEqual(len(pool), 1)
+        pool.close_all()
+
+    def test_touch_refreshes_the_idle_clock(self) -> None:
+        from unittest import mock
+
+        pool = self.make_pool(idle_ttl=50.0)
+        with mock.patch("time.monotonic", side_effect=[0.0, 100.0, 101.0]):
+            pool.get("a", self.cwd)
+            pool.touch("a")
+            self.assertEqual(pool.reap_idle(), 0)
+        self.assertEqual(len(pool), 1)
+
+    def test_touch_absent_key_is_a_noop(self) -> None:
+        pool = self.make_pool()
+        pool.touch("missing")
+        self.assertEqual(len(pool), 0)
+
+    def test_reap_idle_skips_protected_keys(self) -> None:
+        pool = self.make_pool(idle_ttl=0.0)
+        active = pool.get("a", self.cwd)
+        idle = pool.get("b", self.cwd)
+        time.sleep(0.01)
+        self.assertEqual(pool.reap_idle(protected={"a"}), 1)
+        self.assertFalse(active.closed)
+        self.assertTrue(idle.closed)
+        self.assertIn("a", pool._entries)
+        self.assertEqual(pool.reap_idle(), 1)
+        self.assertTrue(active.closed)
+        self.assertEqual(len(pool), 0)
+
+    def test_registry_reap_cutoff_ignores_a_turn_that_starts_mid_scan(self) -> None:
+        from unittest import mock
+
+        from agy_bridge_plugin.client import _ConversationRegistry
+
+        registry = _ConversationRegistry()
+        pool = self.make_pool(idle_ttl=0.0)
+        registry._pool = pool
+        transport = pool.get("active", self.cwd)
+        pool._entries["active"].last_used = 0.0
+
+        cwd = self.cwd
+
+        class RacingConversation:
+            pool_key = "active"
+
+            def is_active(self) -> bool:
+                # A turn starts, parks and releases its pin after the reaper
+                # captured its cutoff but before expiration is evaluated.
+                pool.acquire("active", cwd)
+                pool.release_pin("active")
+                return False
+
+        registry._items["a"] = RacingConversation()
+        with mock.patch("time.monotonic", side_effect=[100.0, 200.0, 200.0]):
+            self.assertEqual(registry.reap(), 0)
+        self.assertFalse(transport.closed)
+        self.assertEqual(len(pool), 1)
+
+    def test_registry_reaper_protects_active_conversations(self) -> None:
+        from agy_bridge_plugin.client import _ConversationRegistry
+
+        class FakeConversation:
+            def __init__(self, pool_key: str, active: bool) -> None:
+                self.pool_key = pool_key
+                self.active = active
+
+            def is_active(self) -> bool:
+                return self.active
+
+        registry = _ConversationRegistry()
+        pool = self.make_pool(idle_ttl=0.0)
+        registry._pool = pool
+        active_transport = pool.get("active", self.cwd)
+        idle_transport = pool.get("idle", self.cwd)
+        registry._items["a"] = FakeConversation("active", True)
+        registry._items["b"] = FakeConversation("idle", False)
+        time.sleep(0.01)
+        self.assertEqual(registry.reap(), 1)
+        self.assertFalse(active_transport.closed)
+        self.assertTrue(idle_transport.closed)
+        registry._items["a"].active = False
+        time.sleep(0.01)
+        self.assertEqual(registry.reap(), 1)
+        self.assertTrue(active_transport.closed)
 
     def test_dead_transport_is_replaced(self) -> None:
         pool = self.make_pool()

@@ -506,6 +506,38 @@ class Conversation:
     def pool_key(self) -> str:
         return f"{self.profile}:{hashlib.sha256(self.key.encode()).hexdigest()[:24]}"
 
+    def is_active(self) -> bool:
+        """True while a turn, parked continuation or unresolved bridge call is live."""
+        prompt = self.prompt
+        if prompt is not None and not prompt.done:
+            return True
+        try:
+            return bool(self.calls.pending())
+        except Exception:  # noqa: BLE001 - activity check must fail safe
+            return True
+
+    def _touch_pool(self) -> None:
+        """Refresh the child's idle clock without touching a missing entry."""
+        try:
+            self.pool.touch(self.pool_key)
+        except Exception:  # noqa: BLE001 - touching must never break a turn
+            pass
+
+    def _begin_pool_turn(self) -> None:
+        """Pin the current child for a turn; replace a transport the reaper took."""
+        transport = self.pool.acquire(self.pool_key, self.cwd)
+        if transport is not self.transport:
+            self.transport = transport
+            self.session = None
+            self._initialized = False
+            self.prompt = None
+
+    def _end_pool_turn(self) -> None:
+        try:
+            self.pool.release_pin(self.pool_key)
+        except Exception:  # noqa: BLE001 - unpinning must never mask a turn result
+            pass
+
     # ── session ────────────────────────────────────────────────
 
     def _on_update(self, update: dict[str, Any]) -> None:
@@ -1015,139 +1047,160 @@ class Conversation:
         timeout: float,
     ) -> dict[str, Any]:
         with self.lock:
-            self.last_native = None
-            self.context_used = 0
-            # A follow-up request may omit ``tools``; keep the live catalog so
-            # meta-tool validation never falls back to an empty set.
-            if tools:
-                self.catalog = Catalog(tools, direct_names=self.config.direct_tools, hidden=_INTERNAL_HIDDEN)
-                _set_catalog(self.server, self.catalog)
-            had_session = self.session is not None and getattr(self.transport, "alive", True)
-            session = self.ensure_session()
-            bypass = _hermes_approval_bypass(self.hermes_session_key)
-            self._sync_agy_mode(session, bypass)
-            self.apply_model(session, model, effort)
+            self._begin_pool_turn()
+            try:
+                return self._run_locked(
+                    messages=messages,
+                    tools=tools,
+                    model=model,
+                    effort=effort,
+                    timeout=timeout,
+                )
+            finally:
+                self._end_pool_turn()
 
-            action = classify_turn(messages, {call.call_id for call in self.calls.pending()})
-            if (
-                action.kind == "recover"
-                and self.turn_count > 0
-                and self.session is not None
-                and self._is_continue_nudge(messages)
-            ):
-                return self._continue_turn(session, timeout)
+    def _run_locked(
+        self,
+        *,
+        messages: list[dict],
+        tools: list[dict],
+        model: str,
+        effort: str,
+        timeout: float,
+    ) -> dict[str, Any]:
+        self.last_native = None
+        self.context_used = 0
+        # A follow-up request may omit ``tools``; keep the live catalog so
+        # meta-tool validation never falls back to an empty set.
+        if tools:
+            self.catalog = Catalog(tools, direct_names=self.config.direct_tools, hidden=_INTERNAL_HIDDEN)
+            _set_catalog(self.server, self.catalog)
+        had_session = self.session is not None and getattr(self.transport, "alive", True)
+        session = self.ensure_session()
+        bypass = _hermes_approval_bypass(self.hermes_session_key)
+        self._sync_agy_mode(session, bypass)
+        self.apply_model(session, model, effort)
 
-            summary = latest_compaction_summary(messages)
-            new_summary = (
-                action.kind == "prompt_user"
-                and summary is not None
-                and summary.fingerprint != self.compaction_fingerprint
-            )
-            # A handoff rotates the native session exactly once, and only away
-            # from a warm or resumed native session. A tool-result turn keeps the
-            # in-flight turn it answers; the next user prompt rotates then. The
-            # same summary fingerprint never rotates twice. Ephemeral
-            # (``persist=False``) conversations never rotate: their one session
-            # is still cold, so there is nothing stale to rotate away from.
-            rotate_fingerprint = (
-                summary.fingerprint
-                if new_summary and self.persist and (had_session or not self.session_fresh)
-                else ""
-            )
+        action = classify_turn(messages, {call.call_id for call in self.calls.pending()})
+        if (
+            action.kind == "recover"
+            and self.turn_count > 0
+            and self.session is not None
+            and self._is_continue_nudge(messages)
+        ):
+            return self._continue_turn(session, timeout)
 
-            if action.kind == "resolve_tool":
-                text = preserve_directives(action.result)
-                self.pending_directives.extend(find_directives(text))
-                self.calls.resolve(action.call_id, _mcp_result(text))
-                self.emitted_calls.discard(action.call_id)
-                turn = self.prompt
-                if turn is None or turn.done:
-                    # A late tool result still has to reach the model, even when
-                    # the parked call already timed out and the turn completed.
-                    late_text = (
-                        action.result
-                        if action.kind == "resolve_tool"
-                        else latest_user_text(messages)
-                    )
-                    turn = self._recover(messages, late_text)
-            elif action.kind == "recover":
-                turn = self._recover(messages, self._spill_text(action.text))
+        summary = latest_compaction_summary(messages)
+        new_summary = (
+            action.kind == "prompt_user"
+            and summary is not None
+            and summary.fingerprint != self.compaction_fingerprint
+        )
+        # A handoff rotates the native session exactly once, and only away
+        # from a warm or resumed native session. A tool-result turn keeps the
+        # in-flight turn it answers; the next user prompt rotates then. The
+        # same summary fingerprint never rotates twice. Ephemeral
+        # (``persist=False``) conversations never rotate: their one session
+        # is still cold, so there is nothing stale to rotate away from.
+        rotate_fingerprint = (
+            summary.fingerprint
+            if new_summary and self.persist and (had_session or not self.session_fresh)
+            else ""
+        )
+
+        if action.kind == "resolve_tool":
+            text = preserve_directives(action.result)
+            self.pending_directives.extend(find_directives(text))
+            self.calls.resolve(action.call_id, _mcp_result(text))
+            self.emitted_calls.discard(action.call_id)
+            turn = self.prompt
+            if turn is None or turn.done:
+                # A late tool result still has to reach the model, even when
+                # the parked call already timed out and the turn completed.
+                late_text = (
+                    action.result
+                    if action.kind == "resolve_tool"
+                    else latest_user_text(messages)
+                )
+                turn = self._recover(messages, late_text)
+        elif action.kind == "recover":
+            turn = self._recover(messages, self._spill_text(action.text))
+        else:
+            # The newest user message is the only image source: a transcript
+            # replay would make agy re-read a picture it already answered.
+            latest = latest_user_turn(messages)
+            images = list(latest.images) if latest is not None else []
+            prompt_text = self._spill_text(action.text)
+            if not prompt_text and not images:
+                # The turn declared an image and extraction skipped it (a
+                # remote URL, a broken file). Answer plainly instead of
+                # raising, and leave the pending prompt, the fresh-session
+                # flag and the snapshot request untouched: nothing was sent,
+                # so the session state must not move.
+                return {
+                    "text": UNUSABLE_IMAGE_REPLY,
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "usage": _fallback_usage(self._native_occupancy()),
+                }
+            if self.prompt is not None and not self.prompt.done:
+                self._abandon_calls("superseded by a new user turn")
+                session.cancel()
+                try:
+                    self.prompt.wait(timeout=2.0)
+                except AcpError:
+                    pass
+                self.prompt = None
+            if new_summary and self.persist and not had_session and self.session_fresh:
+                # A cold persistent session seeded from the compacted
+                # transcript: this one fresh native session is the seed, so
+                # snapshot it once instead of rotating to a second session.
+                self.needs_snapshot = True
+            if rotate_fingerprint:
+                # Hermes compacted its transcript. The old native session
+                # still holds the pre-compaction history, so continuing it
+                # keeps the full context alive; start fresh and seed the
+                # summary plus the newest prompt through the bounded path.
+                previous_occupancy = self._native_occupancy()
+                session = self._new_session(preserve_occupancy=True)
+                # Before ``apply_model`` saves the new record, so a resume of
+                # this rotated session reads the handoff back and stays put.
+                self.compaction_fingerprint = rotate_fingerprint
+                self._sync_agy_mode(session, bypass)
+                self.apply_model(session, model, effort)
+                turn = self._seed_compaction_turn(
+                    session, messages, prompt_text, images, previous_occupancy
+                )
             else:
-                # The newest user message is the only image source: a transcript
-                # replay would make agy re-read a picture it already answered.
-                latest = latest_user_turn(messages)
-                images = list(latest.images) if latest is not None else []
-                prompt_text = self._spill_text(action.text)
-                if not prompt_text and not images:
-                    # The turn declared an image and extraction skipped it (a
-                    # remote URL, a broken file). Answer plainly instead of
-                    # raising, and leave the pending prompt, the fresh-session
-                    # flag and the snapshot request untouched: nothing was sent,
-                    # so the session state must not move.
-                    return {
-                        "text": UNUSABLE_IMAGE_REPLY,
-                        "tool_calls": [],
-                        "finish_reason": "stop",
-                        "usage": _fallback_usage(self._native_occupancy()),
-                    }
-                if self.prompt is not None and not self.prompt.done:
-                    self._abandon_calls("superseded by a new user turn")
-                    session.cancel()
-                    try:
-                        self.prompt.wait(timeout=2.0)
-                    except AcpError:
-                        pass
-                    self.prompt = None
-                if new_summary and self.persist and not had_session and self.session_fresh:
-                    # A cold persistent session seeded from the compacted
-                    # transcript: this one fresh native session is the seed, so
-                    # snapshot it once instead of rotating to a second session.
-                    self.needs_snapshot = True
-                if rotate_fingerprint:
-                    # Hermes compacted its transcript. The old native session
-                    # still holds the pre-compaction history, so continuing it
-                    # keeps the full context alive; start fresh and seed the
-                    # summary plus the newest prompt through the bounded path.
-                    previous_occupancy = self._native_occupancy()
-                    session = self._new_session(preserve_occupancy=True)
-                    # Before ``apply_model`` saves the new record, so a resume of
-                    # this rotated session reads the handoff back and stays put.
-                    self.compaction_fingerprint = rotate_fingerprint
-                    self._sync_agy_mode(session, bypass)
-                    self.apply_model(session, model, effort)
-                    turn = self._seed_compaction_turn(
-                        session, messages, prompt_text, images, previous_occupancy
-                    )
-                else:
-                    fresh = self.session_fresh
-                    self.session_fresh = False
-                    text_block = [{"type": "text", "text": prompt_text}] if prompt_text else []
-                    blocks = (
-                        self._seed_blocks(messages, prompt_text, images)
-                        if fresh
-                        else [*images, *text_block]
-                    )
-                    if self.needs_snapshot:
-                        # The native session was unrecoverable: seed this fresh
-                        # session with a bounded snapshot, never the full transcript.
-                        snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
-                        self.needs_snapshot = False
-                        self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
-                        if snapshot:
-                            blocks.append({"type": "text", "text": snapshot})
-                    self.prompt = session.prompt(blocks)
-                    self._claim_compaction_seed(messages)
-                    self.prompt_started_at = time.monotonic()
-                    self.turn_count += 1
-                    turn = self.prompt
-                    self.telemetry.emit(
-                        "turn_start",
-                        prompt_bytes=sum(len(str(block.get("text") or "")) for block in blocks),
-                        fresh=fresh,
-                        images=len(images),
-                    )
+                fresh = self.session_fresh
+                self.session_fresh = False
+                text_block = [{"type": "text", "text": prompt_text}] if prompt_text else []
+                blocks = (
+                    self._seed_blocks(messages, prompt_text, images)
+                    if fresh
+                    else [*images, *text_block]
+                )
+                if self.needs_snapshot:
+                    # The native session was unrecoverable: seed this fresh
+                    # session with a bounded snapshot, never the full transcript.
+                    snapshot = render_snapshot(messages, max_bytes=self.config.max_snapshot_bytes)
+                    self.needs_snapshot = False
+                    self.telemetry.emit("recovery", snapshot_bytes=len(snapshot.encode()))
+                    if snapshot:
+                        blocks.append({"type": "text", "text": snapshot})
+                self.prompt = session.prompt(blocks)
+                self._claim_compaction_seed(messages)
+                self.prompt_started_at = time.monotonic()
+                self.turn_count += 1
+                turn = self.prompt
+                self.telemetry.emit(
+                    "turn_start",
+                    prompt_bytes=sum(len(str(block.get("text") or "")) for block in blocks),
+                    fresh=fresh,
+                    images=len(images),
+                )
 
-            return self._await_turn(turn, timeout)
+        return self._await_turn(turn, timeout)
 
     def _native_occupancy(self) -> int:
         """agy's last known native context, for a turn that has not reported one."""
@@ -1157,7 +1210,15 @@ class Conversation:
         deadline = time.monotonic() + max(1.0, timeout)
         while True:
             if turn.done:
-                result: PromptResult = turn.wait(timeout=5.0)
+                try:
+                    result: PromptResult = turn.wait(timeout=5.0)
+                except BaseException:
+                    # A failed settlement still ends this prompt: clear it so an
+                    # active check cannot protect the conversation forever, and
+                    # refresh the idle clock at the same boundary.
+                    self.prompt = None
+                    self._touch_pool()
+                    raise
                 pending_directives = list(self.pending_directives)
                 text = self._take_text(finish=True)
                 if not text.strip():
@@ -1392,9 +1453,17 @@ class _ConversationRegistry:
             return list(self._items.values())
 
     def reap(self) -> int:
+        # Capture the cutoff before inspecting activity. A turn that starts or
+        # parks after this point refreshes its pool clock past the cutoff, so
+        # the later expiration scan cannot treat it as idle.
+        cutoff = time.monotonic()
         with self._lock:
             pool = self._pool
-        return pool.reap_idle() if pool is not None else 0
+            conversations = list(self._items.values())
+        if pool is None:
+            return 0
+        protected = {conversation.pool_key for conversation in conversations if conversation.is_active()}
+        return pool.reap_idle(protected=protected, now=cutoff)
 
 
 _REGISTRY = _ConversationRegistry()

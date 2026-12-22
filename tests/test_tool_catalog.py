@@ -224,10 +224,21 @@ class McpToolsTest(unittest.TestCase):
         )
 
     def test_entries_have_the_mcp_shape(self) -> None:
-        for entry in Catalog(TOOLS, direct_names=("web_search",)).mcp_tools():
-            self.assertEqual(set(entry), {"name", "description", "inputSchema"})
+        rows = Catalog(TOOLS, direct_names=("web_search",)).mcp_tools()
+        for entry in rows:
+            expected = {"name", "description", "inputSchema"}
+            if entry["name"] == "web_search":
+                expected.add("_meta")
+            self.assertEqual(set(entry), expected)
             self.assertTrue(entry["description"])
             self.assertEqual(entry["inputSchema"]["type"], "object")
+
+    def test_direct_tools_are_always_loaded_and_meta_tools_stay_lazy(self) -> None:
+        rows = {entry["name"]: entry for entry in Catalog(TOOLS, direct_names=("web_search", "read_file")).mcp_tools()}
+        for name in ("web_search", "read_file"):
+            self.assertEqual(rows[name]["_meta"], {"antigravity/alwaysLoad": True})
+        for name in (*META_TOOL_NAMES, POLL_TOOL):
+            self.assertNotIn("_meta", rows[name])
 
     def test_meta_schemas_are_explicit_and_strict(self) -> None:
         entries = {entry["name"]: entry["inputSchema"] for entry in Catalog(TOOLS).mcp_tools()}

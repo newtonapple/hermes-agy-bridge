@@ -27,11 +27,12 @@ def _is_alive(transport: Any) -> bool:
 
 
 class _PoolEntry:
-    __slots__ = ("transport", "last_used")
+    __slots__ = ("transport", "last_used", "pinned")
 
-    def __init__(self, transport: Any, last_used: float) -> None:
+    def __init__(self, transport: Any, last_used: float, pinned: int = 0) -> None:
         self.transport = transport
         self.last_used = last_used
+        self.pinned = pinned
 
 
 class ProcessPool:
@@ -65,11 +66,12 @@ class ProcessPool:
                 if entry is not None and _is_alive(entry.transport):
                     entry.last_used = time.monotonic()
                     return entry.transport
+                pinned = entry.pinned if entry is not None else 0
                 if entry is not None:
                     stale = entry.transport
                     del self._entries[key]
                 transport = self._transport_factory(self.command, list(self.args), cwd)
-                self._entries[key] = _PoolEntry(transport, time.monotonic())
+                self._entries[key] = _PoolEntry(transport, time.monotonic(), pinned=pinned)
         finally:
             if stale is not None:
                 # Teardown happens outside the lock so a slow close never
@@ -77,6 +79,48 @@ class ProcessPool:
                 # running even when the replacement factory raised.
                 self._close_quietly(stale)
         return transport
+
+    def acquire(self, key: str, cwd: str) -> Any:
+        """Atomically pin the live entry for ``key`` and return its transport.
+
+        Unlike ``get``, the entry cannot be reaped while pinned and a stale
+        cached transport is replaced under the same lock that the reaper uses.
+        """
+        stale: Any = None
+        try:
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None and _is_alive(entry.transport):
+                    entry.last_used = time.monotonic()
+                    entry.pinned += 1
+                    return entry.transport
+                pinned = (entry.pinned if entry is not None else 0) + 1
+                if entry is not None:
+                    stale = entry.transport
+                    del self._entries[key]
+                transport = self._transport_factory(self.command, list(self.args), cwd)
+                self._entries[key] = _PoolEntry(transport, time.monotonic(), pinned=pinned)
+                return transport
+        finally:
+            if stale is not None:
+                self._close_quietly(stale)
+
+    def release_pin(self, key: str) -> None:
+        """Unpin an acquired entry and refresh its idle clock when fully idle."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return
+            entry.last_used = time.monotonic()
+            if entry.pinned > 0:
+                entry.pinned -= 1
+
+    def touch(self, key: str) -> None:
+        """Refresh one live entry's idle clock; no-op when absent."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                entry.last_used = time.monotonic()
 
     def release(self, key: str) -> None:
         """Close and remove the child for ``key``; no-op when absent."""
@@ -93,14 +137,24 @@ class ProcessPool:
         for entry in entries:
             self._close_quietly(entry.transport)
 
-    def reap_idle(self) -> int:
-        """Close children idle longer than ``idle_ttl``; return how many."""
-        now = time.monotonic()
+    def reap_idle(
+        self, protected: set[str] | None = None, *, now: float | None = None
+    ) -> int:
+        """Close children idle longer than ``idle_ttl``; return how many.
+
+        Keys in ``protected`` are skipped even when their idle clock is old:
+        an active turn or a parked bridge call must never lose its child.
+        ``now`` lets the caller supply a cutoff captured before it inspected
+        conversation activity, so a turn that starts in between refreshes its
+        timestamp past the cutoff and is not reaped.
+        """
+        skip = set(protected or ())
+        cutoff = time.monotonic() if now is None else float(now)
         with self._lock:
             expired = [
                 (key, entry)
                 for key, entry in self._entries.items()
-                if now - entry.last_used > self.idle_ttl
+                if entry.pinned == 0 and key not in skip and cutoff - entry.last_used > self.idle_ttl
             ]
             for key, _entry in expired:
                 del self._entries[key]

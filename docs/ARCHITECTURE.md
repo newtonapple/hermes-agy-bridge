@@ -110,6 +110,12 @@ removed when the turn settles.
 
 ## Tool bridge
 
+Each conversation keeps one warm `agy` child. The idle reaper refreshes a
+child's clock on turn activity and skips conversations with an active or
+parked turn, so a long turn cannot lose its child mid-flight. Only genuinely
+idle children close after `idle_ttl`; the next turn resumes the native session
+on a fresh child.
+
 The bridge exposes a small direct set plus three meta tools and the
 bridge-owned poll tool:
 
@@ -145,9 +151,18 @@ result is retained until a poll takes it. A still-running call is never removed
 by a poll timeout; abandon and bridge close settle or drop it. The server never
 executes a Hermes tool itself.
 
+Direct entries in `tools/list` carry `_meta.antigravity/alwaysLoad` so agy
+keeps their schemas eager on runtimes that otherwise lazy-load MCP tools; the
+meta tools and `bridge_poll_result` stay lazy. Tool arguments are normalized
+through unambiguous schema aliases (`path` to `file_path`, `CommandLine` to
+`command`, and similar), and a call missing a required key returns an `isError`
+naming the rendered tool signature instead of parking an unrunnable call.
+
 The MCP listener binds to `127.0.0.1` on a random port with a per-session
 token. `agy` reaches it through the `mcpServers` entry in `session/new` and
-`session/load`.
+`session/load`. Every child environment merges `localhost`, `127.0.0.1` and
+`::1` into both `NO_PROXY` and `no_proxy`, so an inherited proxy setting cannot
+route loopback bridge traffic off-box.
 
 ## Native policy
 

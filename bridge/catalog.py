@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from ..config import DEFAULT_DIRECT_TOOLS
+from .tool_args import missing_arguments_error, missing_tool_arguments, normalize_tool_arguments
 
 #: The bridge's own meta tools. These names are bridge-owned: a Hermes tool
 #: that happens to use one of them is hidden so the meta implementation wins.
@@ -264,8 +265,17 @@ class Catalog:
         return self._specs.get(name.strip())
 
     def mcp_tools(self) -> list[dict]:
-        """The ``tools/list`` payload: the direct set, the meta tools and the poll tool."""
-        rows = [self._specs[name].mcp_entry() for name in self.direct_names]
+        """The ``tools/list`` payload: the direct set, the meta tools and the poll tool.
+
+        Direct entries carry ``_meta.antigravity/alwaysLoad`` so agy keeps their
+        schemas eager on runtimes that otherwise lazy-load MCP tools. Meta tools
+        and the poll tool stay lazy and are discovered through the pair.
+        """
+        rows: list[dict] = []
+        for name in self.direct_names:
+            row = self._specs[name].mcp_entry()
+            row["_meta"] = {"antigravity/alwaysLoad": True}
+            rows.append(row)
         for name in self.meta_names:
             description, schema = _META_TOOLS[name]
             rows.append({"name": name, "description": description, "inputSchema": _copy(schema)})
@@ -338,6 +348,17 @@ class Catalog:
 
     # ── meta calls ─────────────────────────────────────────────
 
+    def prepare_call_arguments(self, name: str, arguments: dict) -> dict:
+        """Normalize aliases and reject missing required args for one live tool."""
+        spec = self._specs.get(name)
+        if spec is None:
+            raise ValueError(f"unknown Hermes tool {name}; find tools with hermes_tool_search")
+        normalized, _renamed = normalize_tool_arguments(spec.input_schema, arguments)
+        missing = missing_tool_arguments(spec.input_schema, normalized)
+        if missing:
+            raise ValueError(missing_arguments_error(name, spec.input_schema, missing))
+        return normalized
+
     def parse_meta_call(self, name: str, arguments: dict) -> MetaCall:
         """Validate a meta-tool request. Raises ``ValueError`` on anything unusable."""
         if name not in META_TOOL_NAMES:
@@ -357,7 +378,8 @@ class Catalog:
                 raise ValueError(
                     f"unknown Hermes tool {target}; find it with hermes_tool_search"
                 )
-            return MetaCall(target, _arguments(args.get("arguments_json")))
+            call_args = _arguments(args.get("arguments_json"))
+            return MetaCall(target, self.prepare_call_arguments(target, call_args))
         if name == META_SEARCH:
             return MetaCall(
                 META_SEARCH,
